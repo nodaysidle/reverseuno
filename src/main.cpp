@@ -97,12 +97,13 @@ int main(int argc, char *argv[]) {
     engine.rootContext()->setContextProperty("tray", &tray);
     engine.rootContext()->setContextProperty("startHidden", command == "daemon");
     engine.load(QUrl("qrc:/Main.qml"));
-    if (engine.rootObjects().isEmpty())
+    engine.load(QUrl("qrc:/Hud.qml"));
+    if (engine.rootObjects().size() < 2)
         return 1;
 
 #ifdef HAVE_LAYERSHELLQT
     if (QGuiApplication::platformName().startsWith("wayland")) {
-        if (auto *hud = engine.rootObjects().first()->findChild<QWindow *>("hudWindow")) {
+        if (auto *hud = qobject_cast<QWindow *>(engine.rootObjects().last())) {
             if (auto *layer = LayerShellQt::Window::get(hud)) {
                 layer->setLayer(LayerShellQt::Window::LayerOverlay);
                 layer->setAnchors(LayerShellQt::Window::AnchorTop);

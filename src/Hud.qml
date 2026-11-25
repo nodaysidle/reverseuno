@@ -33,10 +33,10 @@ Window {
 
     width: targetWidth
     height: 38
-    minimumWidth: width
-    maximumWidth: width
-    minimumHeight: height
-    maximumHeight: height
+    minimumWidth: targetWidth
+    maximumWidth: targetWidth
+    minimumHeight: 38
+    maximumHeight: 38
 
     // Fallback screen positioning when LayerShellQt is not active.
     x: Math.round((Screen.width - width) / 2)
@@ -44,7 +44,7 @@ Window {
 
     visible: backend.showHud && (active || pill.opacity > 0.01)
 
-    signal openRequested()
+    Component.onCompleted: syncState()
 
     function syncState() {
         if (!backend.showHud) {
@@ -74,6 +74,10 @@ Window {
         target: backend
         function onStateChanged() { hud.syncState() }
         function onSettingsChanged() { hud.syncState() }
+        function onErrorChanged() {
+            if (backend.error.length > 0 && backend.state === "error")
+                hud.syncState()
+        }
     }
 
     Timer {
@@ -209,7 +213,7 @@ Window {
 
         TapHandler {
             enabled: hud.isError
-            onTapped: hud.openRequested()
+            onTapped: backend.show()
         }
     }
 }

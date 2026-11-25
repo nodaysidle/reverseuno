@@ -939,11 +939,6 @@ ApplicationWindow {
         }
     }
 
-    Hud {
-        id: hud
-        onOpenRequested: win.showWindow()
-    }
-
     Dialog {
         id: quitDialog
         modal: true
