@@ -35,6 +35,7 @@ class Stt : public QObject {
     Q_OBJECT
 public:
     explicit Stt(const QString &baseUrl = {}, QObject *parent = nullptr);
+    ~Stt() override;
     void transcribe(const QByteArray &wav, const QString &key, const QString &language);
     void abort(); // finished() is not emitted for an aborted request
     bool busy() const { return !m_reply.isNull(); }
@@ -53,6 +54,7 @@ class SttStream : public QObject {
     Q_OBJECT
 public:
     explicit SttStream(const QString &baseUrl = {}, QObject *parent = nullptr);
+    ~SttStream() override;
     void start(const QString &key, const QString &language);
     void sendPcm(const QByteArray &pcm);
     // Sends CloseStream and waits for Metadata, at most 2.5 s; finished() always follows.
@@ -68,7 +70,7 @@ signals:
 
 private:
     void fail();
-    void complete();
+    void complete(bool allowSuccess);
     void onMessage(const QString &message);
 
     QString m_base;

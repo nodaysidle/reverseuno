@@ -36,15 +36,18 @@ Config Config::load(const QString &path) {
     config.language = object.value("language").toString(config.language);
     config.insertMode = object.value("insertMode").toString(config.insertMode);
     config.microphone = object.value("microphone").toString();
+    config.showHud = object.value("showHud").toBool(true);
     if (config.insertMode != "paste" && config.insertMode != "type" && config.insertMode != "copy")
         config.insertMode = "paste";
     return config;
 }
 
 QString Config::save(const QString &path) const {
-    if (!QDir().mkpath(QFileInfo(path).absolutePath()))
-        return QStringLiteral("Could not create %1").arg(QFileInfo(path).absolutePath());
-    QJsonObject object{{"language", language}, {"insertMode", insertMode}};
+    const QString dirPath = QFileInfo(path).absolutePath();
+    if (!QDir().mkpath(dirPath))
+        return QStringLiteral("Could not create %1").arg(dirPath);
+    QFile::setPermissions(dirPath, QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+    QJsonObject object{{"language", language}, {"insertMode", insertMode}, {"showHud", showHud}};
     if (!apiKey.isEmpty())
         object.insert("apiKey", apiKey);
     if (!microphone.isEmpty())
@@ -53,7 +56,11 @@ QString Config::save(const QString &path) const {
     QSaveFile file(path);
     if (!file.open(QIODevice::WriteOnly))
         return file.errorString();
+    if (!file.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner)) {
+        file.cancelWriting();
+        return file.errorString().isEmpty() ? QStringLiteral("Could not set permissions on %1").arg(path)
+                                            : file.errorString();
+    }
     file.write(QJsonDocument(object).toJson());
-    file.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner);
     return file.commit() ? QString() : file.errorString();
 }

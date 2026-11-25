@@ -6,6 +6,7 @@
 #include <QDBusMessage>
 #include <QDBusPendingCallWatcher>
 #include <QDir>
+#include <QElapsedTimer>
 #include <QEventLoop>
 #include <QFile>
 #include <QFileInfo>
@@ -85,7 +86,7 @@ int transcribe(const QStringList &args, const CliOptions &options) {
     for (const QString &arg : args) {
         if (arg == "--json")
             json = true;
-        else if (file.isEmpty() && !arg.startsWith("--"))
+        else if (file.isEmpty() && !arg.startsWith("-"))
             file = arg;
         else
             return fail(options, tr("Unexpected argument: %1").arg(arg));
@@ -106,19 +107,41 @@ int transcribe(const QStringList &args, const CliOptions &options) {
 
     // Raw samples rather than `-f wav -`: a WAV written to a pipe has no final
     // size in its header, and the length is needed for durationMs anyway.
+    constexpr qsizetype kMaxPcmBytes = 100 * 1024 * 1024;
+    constexpr qsizetype kMaxErrBytes = 4096;
+    constexpr qint64 kFfmpegTimeoutMs = 60 * 1000;
+    const QString inputArg = QStringLiteral("file:") + QFileInfo(file).absoluteFilePath();
     QProcess convert;
-    convert.start(ffmpeg, {"-nostdin", "-v", "error", "-i", file, "-ar", "16000", "-ac", "1", "-f", "s16le", "-"});
+    convert.start(ffmpeg, {"-nostdin", "-v", "error", "-i", inputArg, "-ar", "16000", "-ac", "1", "-f", "s16le", "-"});
     if (!convert.waitForStarted(3000))
         return fail(options, tr("Could not run ffmpeg: %1").arg(convert.errorString()));
-    QByteArray pcm;
+    QByteArray pcm, errOut;
+    QElapsedTimer elapsed;
+    elapsed.start();
     while (convert.state() != QProcess::NotRunning) {
         convert.waitForReadyRead(200);
         pcm += convert.readAllStandardOutput();
+        const QByteArray errChunk = convert.readAllStandardError();
+        if (errOut.size() < kMaxErrBytes && !errChunk.isEmpty())
+            errOut += errChunk.left(kMaxErrBytes - errOut.size());
+        if (pcm.size() > kMaxPcmBytes) {
+            convert.kill();
+            convert.waitForFinished(500);
+            return fail(options, tr("ffmpeg could not read %1: %2").arg(file, QStringLiteral("audio exceeds size limit")));
+        }
+        if (elapsed.elapsed() > kFfmpegTimeoutMs) {
+            convert.kill();
+            convert.waitForFinished(500);
+            return fail(options, tr("ffmpeg could not read %1: %2").arg(file, QStringLiteral("timeout")));
+        }
     }
     pcm += convert.readAllStandardOutput();
+    const QByteArray errTail = convert.readAllStandardError();
+    if (errOut.size() < kMaxErrBytes && !errTail.isEmpty())
+        errOut += errTail.left(kMaxErrBytes - errOut.size());
     if (convert.exitStatus() != QProcess::NormalExit || convert.exitCode() != 0)
         return fail(options, tr("ffmpeg could not read %1: %2")
-                                 .arg(file, QString::fromUtf8(convert.readAllStandardError()).trimmed().left(300)));
+                                 .arg(file, QString::fromUtf8(errOut).trimmed().left(300)));
     if (pcm.isEmpty())
         return fail(options, tr("%1 has no audio").arg(file));
 

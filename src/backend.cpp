@@ -2,7 +2,7 @@
 
 #include <QCoreApplication>
 #include <QMediaDevices>
-#include <QThread>
+#include <QMetaObject>
 #include <cmath>
 
 #ifndef APP_VERSION
@@ -34,7 +34,7 @@ Backend::Backend(const BackendOptions &options, QObject *parent)
     if (m_options.capture) {
         m_capture = m_options.capture;
     } else {
-        m_mic = std::make_unique<MicCapture>(this);
+        m_mic = std::make_unique<MicCapture>(nullptr);
         m_capture = m_mic.get();
         auto *devices = new QMediaDevices(this);
         connect(devices, &QMediaDevices::audioInputsChanged, this, [this] {
@@ -53,15 +53,20 @@ Backend::Backend(const BackendOptions &options, QObject *parent)
     });
     connect(&m_stt, &Stt::finished, this, &Backend::onSttResult);
 
+    m_pool.setMaxThreadCount(1);
     m_limit.setSingleShot(true);
     connect(&m_limit, &QTimer::timeout, this, [this] { stop(); });
+    m_settleTimer.setSingleShot(true);
     m_restoreTimer.setSingleShot(true);
-    connect(&m_restoreTimer, &QTimer::timeout, this, &Backend::flushRestore);
+    connect(&m_restoreTimer, &QTimer::timeout, this, [this] { flushRestore(false); });
 }
 
 Backend::~Backend() {
+    ++m_deliveryGen;
+    m_settleTimer.stop();
     cancel();
-    flushRestore();
+    m_pool.waitForDone();
+    flushRestore(true);
 }
 
 QString Backend::version() const { return QStringLiteral(APP_VERSION); }
@@ -177,6 +182,14 @@ void Backend::setInsertMode(const QString &mode) {
     if ((mode != "paste" && mode != "type" && mode != "copy") || mode == m_config.insertMode)
         return;
     m_config.insertMode = mode;
+    saveConfig();
+    emit settingsChanged();
+}
+
+void Backend::setShowHud(bool show) {
+    if (show == m_config.showHud)
+        return;
+    m_config.showHud = show;
     saveConfig();
     emit settingsChanged();
 }
@@ -302,7 +315,11 @@ bool Backend::stop() {
     return true;
 }
 
-void Backend::runBatch() { m_stt.transcribe(SttConfig::wav(m_pcm), m_config.effectiveKey(), m_config.language); }
+void Backend::runBatch() {
+    const QByteArray wav = SttConfig::wav(m_pcm);
+    m_pcm.clear();
+    m_stt.transcribe(wav, m_config.effectiveKey(), m_config.language);
+}
 
 void Backend::onSttResult(const SttResult &result) {
     if (m_state != "transcribing")
@@ -334,18 +351,50 @@ void Backend::deliver(const QString &text) {
     emit historyChanged();
     setState("inserting");
 
-    if (m_stopped.isValid()) {
-        const qint64 wait = m_options.settleMs - m_stopped.elapsed();
-        if (wait > 0)
-            QThread::msleep(ulong(wait));
+    const quint64 gen = ++m_deliveryGen;
+    const QString mode = m_config.insertMode;
+    const Paste::Window target = m_target;
+    const qint64 wait = m_stopped.isValid() ? qMax<qint64>(0, m_options.settleMs - m_stopped.elapsed()) : 0;
+    m_settleTimer.stop();
+    m_settleTimer.disconnect(this);
+    if (wait > 0) {
+        connect(&m_settleTimer, &QTimer::timeout, this, [this, gen, text, mode, target] {
+            if (gen == m_deliveryGen && m_state == "inserting")
+                dispatchInsert(gen, text, mode, target);
+        });
+        m_settleTimer.start(int(wait));
+    } else {
+        dispatchInsert(gen, text, mode, target);
     }
-    const Paste::Result result = m_options.insert(text, m_config.insertMode, m_target);
+}
+
+void Backend::dispatchInsert(quint64 gen, const QString &text, const QString &mode, const Paste::Window &target) {
+    // Flush any pending restore BEFORE insert() snapshots the clipboard.
+    bool hasPendingRestore = false;
+    Paste::Result pendingRestore;
+    if (m_restore.restoreDelayMs > 0) {
+        m_restoreTimer.stop();
+        hasPendingRestore = true;
+        pendingRestore = m_restore;
+        m_restore = {};
+    }
+    const auto insertFn = m_options.insert;
+    m_pool.start([this, gen, text, mode, target, insertFn, hasPendingRestore, pendingRestore] {
+        if (hasPendingRestore)
+            Paste::restore(pendingRestore.snapshot, pendingRestore.written);
+        const Paste::Result result = insertFn(text, mode, target);
+        QMetaObject::invokeMethod(this, [this, gen, result] { onInsertFinished(gen, result); }, Qt::QueuedConnection);
+    });
+}
+
+void Backend::onInsertFinished(quint64 gen, const Paste::Result &result) {
+    if (gen != m_deliveryGen || m_state != "inserting")
+        return;
     m_delivered = result.ok || result.onClipboard;
     if (result.ok) {
         setNotice(result.note);
         setState("done");
         if (result.restoreDelayMs > 0) {
-            flushRestore();
             m_restore = result;
             m_restoreTimer.start(result.restoreDelayMs);
         }
@@ -355,11 +404,16 @@ void Backend::deliver(const QString &text) {
     emit unsavedChanged();
 }
 
-void Backend::flushRestore() {
-    if (!m_restoreTimer.isActive())
-        return;
+void Backend::flushRestore(bool sync) {
     m_restoreTimer.stop();
-    Paste::restore(m_restore.snapshot, m_restore.written);
+    if (m_restore.restoreDelayMs <= 0)
+        return;
+    const Paste::Result pending = m_restore;
+    m_restore = {};
+    if (sync)
+        Paste::restore(pending.snapshot, pending.written);
+    else
+        m_pool.start([pending] { Paste::restore(pending.snapshot, pending.written); });
 }
 
 bool Backend::toggle() { return m_state == "listening" ? stop() : start(); }
@@ -367,6 +421,8 @@ bool Backend::toggle() { return m_state == "listening" ? stop() : start(); }
 bool Backend::cancel() {
     if (!busy())
         return false;
+    ++m_deliveryGen;
+    m_settleTimer.stop();
     endListening();
     discardStream();
     m_stt.abort();
@@ -376,6 +432,15 @@ bool Backend::cancel() {
     setNotice(tr("Cancelled"));
     setState("idle");
     return true;
+}
+
+void Backend::clearError() {
+    if (m_error.isEmpty())
+        return;
+    m_error.clear();
+    emit errorChanged();
+    if (m_state == "error")
+        setState("idle");
 }
 
 void Backend::copyTranscript() { copyText(m_transcript); }
@@ -397,6 +462,7 @@ void Backend::copyText(const QString &text) {
 
 void Backend::quit() {
     cancel();
-    flushRestore();
+    m_pool.waitForDone();
+    flushRestore(true);
     QCoreApplication::quit();
 }

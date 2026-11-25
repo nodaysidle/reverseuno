@@ -115,10 +115,25 @@ Paste::Snapshot Paste::snapshot() {
     Snapshot s;
     s.hasText = readText(&s.text);
     const Run types = run("wl-paste", {"--list-types"}, {}, 800);
-    if (types.started && types.code == 0 && types.out.contains("image/png")) {
-        const Run image = run("wl-paste", {"--type", "image/png"}, {}, 1500);
-        if (image.started && image.code == 0 && image.out.size() <= 20 * 1024 * 1024)
-            s.image = image.out;
+    if (types.started && types.code == 0) {
+        bool hasPng = false;
+        for (const QByteArray &rawLine : types.out.split('\n')) {
+            const QByteArray mime = rawLine.trimmed();
+            if (mime.isEmpty())
+                continue;
+            if (mime == "image/png") {
+                hasPng = true;
+            } else if (!mime.startsWith("text/plain") && mime != "UTF8_STRING" && mime != "STRING" && mime != "TEXT") {
+                s.hasOther = true;
+            }
+        }
+        if (hasPng) {
+            const Run image = run("wl-paste", {"--type", "image/png"}, {}, 1500);
+            if (image.started && image.code == 0 && image.out.size() <= 20 * 1024 * 1024)
+                s.image = image.out;
+            else
+                s.hasOther = true;
+        }
     }
     return s;
 }
@@ -131,6 +146,8 @@ bool Paste::restore(const Snapshot &snapshot, const QString &written) {
         return run("wl-copy", {"--type", "image/png"}, snapshot.image, 2000, true).code == 0;
     if (snapshot.hasText)
         return copyText(snapshot.text);
+    if (snapshot.hasOther)
+        return false;
     return run("wl-copy", {"--clear"}, {}, 1000, true).code == 0;
 }
 
@@ -156,8 +173,10 @@ Paste::Result Paste::insert(const QString &text, const QString &mode, const Wind
         if (active.address != target.address) {
             // Never type into a window the user did not dictate into.
             r.onClipboard = copyText(text);
-            r.error = tr("Could not return focus to %1; the text is on your clipboard.")
-                          .arg(target.windowClass.isEmpty() ? tr("the original window") : target.windowClass);
+            r.error = r.onClipboard
+                          ? tr("Could not return focus to %1; the text is on your clipboard.")
+                                .arg(target.windowClass.isEmpty() ? tr("the original window") : target.windowClass)
+                          : tr("wl-copy could not set the clipboard");
             return r;
         }
     }

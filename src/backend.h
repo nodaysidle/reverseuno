@@ -3,6 +3,7 @@
 #include <QElapsedTimer>
 #include <QObject>
 #include <QPointer>
+#include <QThreadPool>
 #include <QTimer>
 #include <QVariantList>
 #include <functional>
@@ -44,6 +45,7 @@ class Backend : public QObject {
     Q_PROPERTY(QString microphone READ microphone WRITE setMicrophone NOTIFY settingsChanged)
     Q_PROPERTY(QString language READ language WRITE setLanguage NOTIFY settingsChanged)
     Q_PROPERTY(QString insertMode READ insertMode WRITE setInsertMode NOTIFY settingsChanged)
+    Q_PROPERTY(bool showHud READ showHud WRITE setShowHud NOTIFY settingsChanged)
     Q_PROPERTY(bool hasKey READ hasKey NOTIFY keyChanged)
     Q_PROPERTY(bool keyFromEnvironment READ keyFromEnvironment NOTIFY keyChanged)
     Q_PROPERTY(QString version READ version CONSTANT)
@@ -77,6 +79,7 @@ public:
     QString microphone() const { return m_config.microphone; }
     QString language() const { return m_config.language; }
     QString insertMode() const { return m_config.insertMode; }
+    bool showHud() const { return m_config.showHud; }
     bool hasKey() const { return !m_config.effectiveKey().isEmpty(); }
     bool keyFromEnvironment() const { return Config::keyFromEnvironment(); }
     QString version() const;
@@ -96,6 +99,7 @@ public:
     void setMicrophone(const QString &description);
     void setLanguage(const QString &code);
     void setInsertMode(const QString &mode);
+    void setShowHud(bool show);
 
     // Starts a session. False when one is already running ("busy"), the key or
     // the microphone is missing; failureReason() says which.
@@ -106,6 +110,7 @@ public:
     Q_INVOKABLE bool cancel();
     Q_INVOKABLE void copyTranscript();
     Q_INVOKABLE void copyText(const QString &text);
+    Q_INVOKABLE void clearError();
     // Write-only: the key is never read back by the window.
     Q_INVOKABLE void setApiKey(const QString &key);
     Q_INVOKABLE void show() {
@@ -157,8 +162,10 @@ private:
     void discardStream();
     void runBatch();
     void deliver(const QString &text);
+    void dispatchInsert(quint64 gen, const QString &text, const QString &mode, const Paste::Window &target);
+    void onInsertFinished(quint64 gen, const Paste::Result &result);
     void onSttResult(const SttResult &result);
-    void flushRestore();
+    void flushRestore(bool sync = false);
     void saveConfig();
     QString keyProblem() const;
 
@@ -168,14 +175,16 @@ private:
     Capture *m_capture = nullptr;
     Stt m_stt;
     QPointer<SttStream> m_stream;
-    QTimer m_limit, m_restoreTimer;
+    QTimer m_limit, m_restoreTimer, m_settleTimer;
+    QThreadPool m_pool;
     QElapsedTimer m_stopped;
 
     QString m_state = "idle", m_interim, m_transcript, m_notice, m_error, m_failure;
     QStringList m_history;
     QVariantList m_levels;
     QByteArray m_pcm;
-    bool m_hasSpeech = false, m_delivered = true, m_streamUsable = false;
+    bool m_hasSpeech = false, m_delivered = true;
+    quint64 m_deliveryGen = 0;
     Paste::Window m_target;
     Paste::Result m_restore;
     bool m_hotkeysInstalled = false, m_autostartInstalled = false;

@@ -18,6 +18,7 @@ public:
         QString text;
         QByteArray image;
         bool hasText = false;
+        bool hasOther = false;
     };
     struct Result {
         bool ok = false;

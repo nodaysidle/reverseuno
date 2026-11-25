@@ -5,11 +5,17 @@
 #include <QDBusConnectionInterface>
 #include <QGuiApplication>
 #include <QIcon>
+#include <QMargins>
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
 #include <QQuickStyle>
 #include <QTextStream>
 #include <QUrl>
+#include <QWindow>
+
+#ifdef HAVE_LAYERSHELLQT
+#include <LayerShellQt/Window>
+#endif
 
 #include "backend.h"
 #include "cli.h"
@@ -24,7 +30,7 @@
 
 int main(int argc, char *argv[]) {
     const QString command = argc > 1 ? QString::fromLocal8Bit(argv[1]) : QStringLiteral("open");
-    const bool headless = isHeadlessCommand(command);
+    const bool headless = command != "open" && command != "daemon";
     // Commands without a window must not need a display.
     if (headless) {
         qputenv("QT_QPA_PLATFORM", "offscreen");
@@ -39,7 +45,7 @@ int main(int argc, char *argv[]) {
 
     // Anything that is not a window command goes to the CLI, which also
     // answers an unknown command with the usage text and exit code 2.
-    if (headless || (command != "open" && command != "daemon")) {
+    if (headless) {
         QTextStream out(stdout), err(stderr);
         return runCli(app.arguments().mid(1), {{}, {}, {}, &out, &err});
     }
@@ -93,6 +99,23 @@ int main(int argc, char *argv[]) {
     engine.load(QUrl("qrc:/Main.qml"));
     if (engine.rootObjects().isEmpty())
         return 1;
+
+#ifdef HAVE_LAYERSHELLQT
+    if (QGuiApplication::platformName().startsWith("wayland")) {
+        if (auto *hud = engine.rootObjects().first()->findChild<QWindow *>("hudWindow")) {
+            if (auto *layer = LayerShellQt::Window::get(hud)) {
+                layer->setLayer(LayerShellQt::Window::LayerOverlay);
+                layer->setAnchors(LayerShellQt::Window::AnchorTop);
+                layer->setExclusiveZone(-1);
+                layer->setKeyboardInteractivity(LayerShellQt::Window::KeyboardInteractivityNone);
+                layer->setActivateOnShow(false);
+                layer->setWantsToBeOnActiveScreen(true);
+                layer->setMargins(QMargins(0, 44, 0, 0));
+                layer->setScope(QStringLiteral("reverseuno-hud"));
+            }
+        }
+    }
+#endif
 
     return app.exec();
 }

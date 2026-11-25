@@ -15,7 +15,7 @@ Tray::Tray(Theme *theme, Backend *backend, const QString &cacheDirectory, QObjec
     if (m_directory.isEmpty()) {
         QString base = QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation);
         if (base.isEmpty())
-            base = QStandardPaths::writableLocation(QStandardPaths::TempLocation);
+            base = QStandardPaths::writableLocation(QStandardPaths::CacheLocation);
         m_directory = base + "/reverseuno-tray";
     }
     QDir(m_directory).mkpath(".");

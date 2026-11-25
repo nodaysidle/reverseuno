@@ -16,7 +16,7 @@ const QByteArray kEnd = "-- <<< reverseuno";
 
 QString luaString(const QString &value) {
     QString escaped = value;
-    escaped.replace('\\', "\\\\").replace('"', "\\\"");
+    escaped.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n").replace('\r', "\\r");
     return '"' + escaped + '"';
 }
 

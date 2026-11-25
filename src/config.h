@@ -9,6 +9,7 @@ struct Config {
     QString language = "auto";
     QString insertMode = "paste"; // paste | type | copy
     QString microphone;           // device description; empty means the default
+    bool showHud = true;
 
     static QString defaultPath();
     // A missing file gives defaults; a corrupt one is moved aside and gives defaults.

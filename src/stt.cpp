@@ -84,6 +84,8 @@ QByteArray wav(const QByteArray &pcm, int sampleRate) {
 Stt::Stt(const QString &baseUrl, QObject *parent)
     : QObject(parent), m_base(baseUrl.isEmpty() ? SttConfig::batchUrl() : baseUrl) {}
 
+Stt::~Stt() { abort(); }
+
 void Stt::abort() {
     if (!m_reply)
         return;
@@ -117,12 +119,19 @@ void Stt::transcribe(const QByteArray &wav, const QString &key, const QString &l
             if (detail.isEmpty())
                 detail = QString::fromUtf8(body.left(200)).simplified();
             result.error = tr("Deepgram error (HTTP %1): %2").arg(status).arg(detail);
+        } else if (reply->error() != QNetworkReply::NoError) {
+            result.error = tr("Network error: %1").arg(reply->errorString());
         } else {
-            const QJsonObject channel = QJsonDocument::fromJson(body).object()
-                                            .value("results").toObject().value("channels").toArray().first().toObject();
-            result.ok = true;
-            result.text = channel.value("alternatives").toArray().first().toObject().value("transcript").toString().trimmed();
-            result.language = channel.value("detected_language").toString(language == "auto" ? QString() : language);
+            QJsonParseError parseError;
+            const QJsonDocument doc = QJsonDocument::fromJson(body, &parseError);
+            if (parseError.error != QJsonParseError::NoError || !doc.isObject()) {
+                result.error = tr("Deepgram error (HTTP %1): %2").arg(status).arg(parseError.errorString());
+            } else {
+                const QJsonObject channel = doc.object().value("results").toObject().value("channels").toArray().at(0).toObject();
+                result.ok = true;
+                result.text = channel.value("alternatives").toArray().at(0).toObject().value("transcript").toString().trimmed();
+                result.language = channel.value("detected_language").toString(language == "auto" ? QString() : language);
+            }
         }
         emit finished(result);
     });
@@ -142,7 +151,7 @@ SttStream::SttStream(const QString &baseUrl, QObject *parent)
             m_socket.sendTextMessage(R"({"type":"KeepAlive"})");
     });
     connect(&m_connectTimeout, &QTimer::timeout, this, &SttStream::fail);
-    connect(&m_finishTimeout, &QTimer::timeout, this, &SttStream::complete);
+    connect(&m_finishTimeout, &QTimer::timeout, this, [this] { complete(false); });
     connect(&m_socket, &QWebSocket::connected, this, [this] {
         m_open = true;
         m_connectTimeout.stop();
@@ -160,6 +169,8 @@ SttStream::SttStream(const QString &baseUrl, QObject *parent)
         fail();
     });
 }
+
+SttStream::~SttStream() { abort(); }
 
 void SttStream::start(const QString &key, const QString &language) {
     m_language = language;
@@ -192,18 +203,18 @@ void SttStream::onMessage(const QString &message) {
     const QString type = object.value("type").toString();
     if (type == "Results") {
         const QString transcript = object.value("channel").toObject().value("alternatives").toArray()
-                                       .first().toObject().value("transcript").toString().trimmed();
+                                       .at(0).toObject().value("transcript").toString().trimmed();
         if (object.value("is_final").toBool()) {
             if (!transcript.isEmpty())
                 m_finals << transcript;
             m_interim.clear();
-        } else if (!transcript.isEmpty()) {
+        } else {
             m_interim = transcript;
         }
         emit interim(text());
     } else if (type == "Metadata") {
         if (m_finishing)
-            complete();
+            complete(!m_failed);
     } else if (type == "Error" || type == "error") {
         fail();
     }
@@ -215,7 +226,7 @@ void SttStream::finish() {
     m_finishing = true;
     // Not connected yet (or already broken): there is nothing to wait for.
     if (!m_open) {
-        complete();
+        complete(false);
         return;
     }
     m_socket.sendTextMessage(R"({"type":"CloseStream"})");
@@ -231,10 +242,10 @@ void SttStream::fail() {
     m_connectTimeout.stop();
     m_keepAlive.stop();
     if (m_finishing)
-        complete();
+        complete(false);
 }
 
-void SttStream::complete() {
+void SttStream::complete(bool allowSuccess) {
     if (m_done)
         return;
     m_done = true;
@@ -244,8 +255,10 @@ void SttStream::complete() {
     m_socket.disconnect(this);
     m_socket.abort();
     SttResult result;
-    result.text = text();
-    result.ok = !result.text.isEmpty();
+    const QString finalText = m_finals.join(' ').trimmed();
+    result.ok = allowSuccess && !m_failed && !finalText.isEmpty();
+    if (result.ok)
+        result.text = finalText;
     result.language = m_language;
     emit finished(result);
 }

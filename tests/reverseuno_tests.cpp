@@ -212,7 +212,7 @@ private:
 // A Deepgram-shaped WebSocket server.
 class WsFake : public QObject {
 public:
-    enum Mode { Normal, Silent, CloseAtOnce };
+    enum Mode { Normal, Silent, CloseAtOnce, ErrorAfterPartial };
     WsFake() : server("fake", QWebSocketServer::NonSecureMode) {
         QVERIFY(server.listen(QHostAddress::LocalHost, 0));
         connect(&server, &QWebSocketServer::newConnection, this, [this] {
@@ -224,7 +224,7 @@ public:
             }
             connect(socket, &QWebSocket::binaryMessageReceived, this, [this, socket](const QByteArray &frame) {
                 bytes += frame.size();
-                if (mode == Normal && !sentInterim) {
+                if ((mode == Normal || mode == ErrorAfterPartial) && !sentInterim) {
                     sentInterim = true;
                     socket->sendTextMessage(result("hel", false));
                 }
@@ -235,6 +235,9 @@ public:
                     for (const QString &segment : finals)
                         socket->sendTextMessage(result(segment, true));
                     socket->sendTextMessage(R"({"type":"Metadata"})");
+                } else if (message.contains("CloseStream") && mode == ErrorAfterPartial) {
+                    socket->sendTextMessage(result("partial", true));
+                    socket->sendTextMessage(R"({"type":"Error","message":"dropped"})");
                 }
             });
         });
@@ -396,7 +399,7 @@ private slots:
         static const QRegularExpression direct("(?<![A-Za-z_])(?:qsTr|tr)\\(\\s*\"((?:[^\"\\\\]|\\\\.)*)\"");
         static const QRegularExpression translate("translate\\(\\s*\"[^\"]*\"\\s*,\\s*\"((?:[^\"\\\\]|\\\\.)*)\"");
         QSet<QString> used;
-        QStringList files = QDir(SRCDIR).entryList({"*.cpp", "Main.qml"}, QDir::Files);
+        QStringList files = QDir(SRCDIR).entryList({"*.cpp", "*.qml"}, QDir::Files);
         QVERIFY(files.size() > 5);
         for (const QString &name : std::as_const(files)) {
             const QString text = QString::fromUtf8(readFile(QString(SRCDIR) + "/" + name));
@@ -717,13 +720,18 @@ private slots:
         Config config;
         config.apiKey = "secret";
         config.language = "sl";
+        config.showHud = false;
         QCOMPARE(config.save(path), QString());
         QVERIFY(isPrivate(path));
-        QCOMPARE(Config::load(path).apiKey, QString("secret"));
-        QCOMPARE(Config::load(path).language, QString("sl"));
+        const Config loaded = Config::load(path);
+        QCOMPARE(loaded.apiKey, QString("secret"));
+        QCOMPARE(loaded.language, QString("sl"));
+        QCOMPARE(loaded.showHud, false);
 
         writeFile(path, "{not json");
-        QCOMPARE(Config::load(path).language, QString("auto"));
+        const Config fallback = Config::load(path);
+        QCOMPARE(fallback.language, QString("auto"));
+        QCOMPARE(fallback.showHud, true);
         QVERIFY(!QFile::exists(path));
         QCOMPARE(QDir(dir.path() + "/c").entryList({"config.json.corrupt-*"}).size(), 1);
     }
@@ -1208,6 +1216,121 @@ private slots:
         QCOMPARE(shown.count(), 1);
         bus.unregisterService(name);
         bus.unregisterObject(Service::objectPath());
+    }
+
+    // ---- Phase 1 regression tests --------------------------------------------------
+
+    void batchHandlesEmptyJsonArraysAndInvalidJson() {
+        HttpFake http;
+        http.body = R"({"results":{"channels":[]}})";
+        {
+            Stt stt(http.url());
+            QSignalSpy spy(&stt, &Stt::finished);
+            stt.transcribe(SttConfig::wav(sine(250)), "k", "en");
+            QTRY_COMPARE(spy.count(), 1);
+            const SttResult res = spy.first().first().value<SttResult>();
+            QVERIFY(res.ok);
+            QVERIFY(res.text.isEmpty());
+        }
+        http.body = "{not valid json";
+        {
+            Stt stt(http.url());
+            QSignalSpy spy(&stt, &Stt::finished);
+            stt.transcribe(SttConfig::wav(sine(250)), "k", "en");
+            QTRY_COMPARE(spy.count(), 1);
+            const SttResult res = spy.first().first().value<SttResult>();
+            QVERIFY(!res.ok);
+            QVERIFY(res.error.contains("HTTP 200"));
+        }
+    }
+
+    void streamErrorAfterPartialTextFallsBackToBatch() {
+        Rig rig(true);
+        rig.ws.mode = WsFake::ErrorAfterPartial;
+        rig.http.body = R"({"results":{"channels":[{"detected_language":"en","alternatives":[{"transcript":"full batch transcript"}]}]}})";
+        QVERIFY(rig.backend->start());
+        rig.speak(1000);
+        QTRY_VERIFY(!rig.backend->interim().isEmpty());
+        QVERIFY(rig.backend->stop());
+        QTRY_COMPARE_WITH_TIMEOUT(rig.backend->state(), QString("done"), 8000);
+        QCOMPARE(rig.http.requests.size(), 1);
+        QCOMPARE(rig.inserts.size(), 1);
+        QCOMPARE(rig.inserts[0].text, QString("full batch transcript"));
+    }
+
+    void streamDestructionWhileConnectedIsSafe() {
+        WsFake ws;
+        {
+            SttStream stream(ws.url());
+            stream.start("k", "en");
+            QTRY_COMPARE(ws.requests.size(), 1);
+            stream.sendPcm(QByteArray(640, 'a'));
+            // Destroyed while connected without explicit abort()
+        }
+        QTest::qWait(50);
+    }
+
+    void pasteDoesNotClearUnsupportedClipboardMimeTypes() {
+        FakeTools tools;
+        writeFile(tools.path("wl-paste"),
+                  "#!/bin/sh\nD='" + tools.path("").toUtf8() + "'\n"
+                  "case \"$*\" in\n"
+                  " *--list-types*) printf 'image/jpeg\\n' ;;\n"
+                  " *) [ -e \"$D/clip\" ] && /usr/bin/cat \"$D/clip\" || exit 1 ;;\n"
+                  "esac\n",
+                  true);
+        const Paste::Result result = Paste::insert("dictated", "paste", {"0x1", "firefox", "t"});
+        QVERIFY2(result.ok, qPrintable(result.error));
+        QVERIFY(result.snapshot.hasOther);
+        QVERIFY(!Paste::restore(result.snapshot, result.written));
+        QVERIFY(!tools.log().contains("wl-copy --clear"));
+    }
+
+    void rapidDictationsPreserveOriginalClipboard() {
+        FakeTools tools;
+        writeFile(tools.path("clip"), "original-secret");
+
+        QTemporaryDir dir;
+        HttpFake http;
+        FakeCapture capture;
+        BackendOptions options;
+        options.configPath = dir.path() + "/config/config.json";
+        options.sttUrl = http.url();
+        options.sttWsUrl = kDeadWs;
+        options.settleMs = 0;
+        options.capture = &capture;
+        options.activeWindow = [] { return Paste::Window{"0x1", "firefox", "t"}; };
+        Backend backend(options);
+        backend.setApiKey("test-key");
+
+        http.body = R"({"results":{"channels":[{"detected_language":"en","alternatives":[{"transcript":"first"}]}]}})";
+        QVERIFY(backend.start());
+        backend.pushPcm(sine(500));
+        QVERIFY(backend.stop());
+        QTRY_COMPARE_WITH_TIMEOUT(backend.state(), QString("done"), 8000);
+        QCOMPARE(tools.clip(), QString("first"));
+
+        // Immediately start a second dictation within the 500ms restore window
+        http.body = R"({"results":{"channels":[{"detected_language":"en","alternatives":[{"transcript":"second"}]}]}})";
+        QVERIFY(backend.start());
+        backend.pushPcm(sine(500));
+        QVERIFY(backend.stop());
+        QTRY_COMPARE_WITH_TIMEOUT(backend.state(), QString("done"), 8000);
+        QCOMPARE(tools.clip(), QString("second"));
+
+        // After the restore timer fires, the ORIGINAL clipboard must be back, not "first"
+        QTRY_COMPARE_WITH_TIMEOUT(tools.clip(), QString("original-secret"), 2000);
+    }
+
+    void clearErrorResetsErrorState() {
+        Rig rig;
+        rig.backend->setApiKey({});
+        QVERIFY(!rig.backend->start());
+        QCOMPARE(rig.backend->state(), QString("error"));
+        QVERIFY(!rig.backend->error().isEmpty());
+        rig.backend->clearError();
+        QVERIFY(rig.backend->error().isEmpty());
+        QCOMPARE(rig.backend->state(), QString("idle"));
     }
 };
 

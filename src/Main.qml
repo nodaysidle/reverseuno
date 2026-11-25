@@ -12,16 +12,21 @@ ApplicationWindow {
     minimumHeight: 460
     visible: !startHidden
     title: "reverseuno"
-    color: "#0e0e10"
+    color: theme.background
 
-    Material.theme: Material.Dark
+    Material.theme: theme.dark ? Material.Dark : Material.Light
     Material.accent: theme.accent
     Material.roundedScale: theme.radius
 
-    readonly property color card: "#17171a"
-    readonly property color line: "#2a2a2f"
-    readonly property color dim: "#a4a4ae"
-    readonly property color danger: "#ff6b6b"
+    readonly property color accentColor: theme.accent
+    readonly property color card: theme.surface
+    readonly property color drawer: theme.surfaceAlt
+    readonly property color line: theme.border
+    readonly property color fg: theme.foreground
+    readonly property color dim: theme.muted
+    readonly property color danger: theme.danger
+    readonly property color success: theme.success
+    readonly property color warning: theme.warning
 
     property bool helpVisible: false
     property bool settingsVisible: false
@@ -31,6 +36,23 @@ ApplicationWindow {
     readonly property bool plain: !typing && !quitDialog.visible
     readonly property bool narrow: width < 720
     readonly property bool listening: backend.state === "listening"
+    readonly property bool processing: backend.state === "transcribing" || backend.state === "inserting"
+    readonly property string stateText: backend.state === "listening" ? qsTr("Listening")
+        : backend.state === "transcribing" ? qsTr("Transcribing")
+        : backend.state === "inserting" ? qsTr("Inserting")
+        : backend.state === "done" ? qsTr("Done")
+        : backend.state === "error" ? qsTr("Error")
+        : qsTr("Ready")
+    readonly property bool micDisconnected: backend.microphone.length > 0 && backend.microphones.indexOf(backend.microphone) < 0
+    readonly property var micModel: {
+        var list = [qsTr("Default microphone")]
+        if (micDisconnected)
+            list.push(qsTr("%1 (disconnected)").arg(backend.microphone))
+        return list.concat(backend.microphones)
+    }
+    readonly property int micCurrentIndex: backend.microphone.length === 0 ? 0
+        : micDisconnected ? 1
+        : backend.microphones.indexOf(backend.microphone) + 1
 
     readonly property var languages: [
         { code: "auto", text: qsTr("Auto-detect") },
@@ -46,14 +68,14 @@ ApplicationWindow {
         { code: "copy", text: qsTr("Copy only") }
     ]
 
-    function stateWord(state) {
-        switch (state) {
-        case "listening": return qsTr("Listening")
-        case "transcribing": return qsTr("Transcribing")
-        case "inserting": return qsTr("Inserting")
-        case "done": return qsTr("Done")
-        case "error": return qsTr("Error")
-        default: return qsTr("Ready")
+    function selectMicrophone(index) {
+        if (index === 0)
+            backend.microphone = ""
+        else if (micDisconnected) {
+            if (index >= 2)
+                backend.microphone = backend.microphones[index - 2]
+        } else {
+            backend.microphone = backend.microphones[index - 1]
         }
     }
 
@@ -111,6 +133,11 @@ ApplicationWindow {
         }
     }
 
+    onVisibleChanged: {
+        if (visible)
+            theme.refreshRounding()
+    }
+
     onClosing: function (close) {
         // Closing only hides the window; the push-to-talk keys keep working.
         close.accepted = false
@@ -135,14 +162,14 @@ ApplicationWindow {
 
     Shortcut { sequence: "?"; context: Qt.ApplicationShortcut; enabled: win.plain; onActivated: win.helpVisible = !win.helpVisible }
     Shortcut { sequence: "Q"; context: Qt.ApplicationShortcut; enabled: win.plain; onActivated: win.requestQuit() }
-    Shortcut { sequence: "Space"; context: Qt.ApplicationShortcut; enabled: win.plain && !win.settingsVisible; onActivated: backend.toggle() }
+    Shortcut { sequence: "Space"; context: Qt.ApplicationShortcut; enabled: win.plain && !win.settingsVisible && !win.setupVisible && !win.helpVisible; onActivated: backend.toggle() }
     Shortcut { sequence: "S"; context: Qt.ApplicationShortcut; enabled: win.plain; onActivated: win.openSettings(!win.settingsVisible) }
     Shortcut { sequence: "Ctrl+,"; context: Qt.ApplicationShortcut; enabled: !quitDialog.visible; onActivated: win.openSettings(!win.settingsVisible) }
     Shortcut {
         sequences: ["Ctrl+C", "Return", "Enter"]
         context: Qt.ApplicationShortcut
         // With a selection in the transcript, Ctrl+C copies just that.
-        enabled: win.plain && !win.settingsVisible && transcriptText.selectedText.length === 0
+        enabled: win.plain && !win.settingsVisible && !win.setupVisible && !win.helpVisible && transcriptText.selectedText.length === 0
         onActivated: backend.copyTranscript()
     }
     Shortcut {
@@ -156,8 +183,10 @@ ApplicationWindow {
                 win.openSetup(false)
             else if (win.settingsVisible)
                 win.openSettings(false)
+            else if (backend.busy)
+                backend.cancel()
             else
-                win.requestQuit()
+                win.hide()
         }
     }
 
@@ -167,8 +196,8 @@ ApplicationWindow {
         background: Rectangle {
             implicitHeight: 40
             radius: Math.min(6, theme.radius)
-            color: action.down ? "#33333a" : "#26262b"
-            border.color: action.enabled ? "#4a4a52" : win.line
+            color: action.down ? Qt.alpha(win.fg, 0.14) : Qt.alpha(win.fg, 0.08)
+            border.color: action.enabled ? Qt.alpha(win.fg, 0.28) : win.line
         }
     }
 
@@ -198,12 +227,12 @@ ApplicationWindow {
                     Layout.preferredWidth: 12
                     Layout.preferredHeight: 12
                     radius: 6
-                    color: row.ok ? "#4cd964" : win.danger
+                    color: row.ok ? win.success : win.danger
                 }
                 Label { text: row.title; font.bold: true; Layout.fillWidth: true; elide: Text.ElideRight }
                 Label {
                     text: row.ok ? qsTr("Ready") : qsTr("Needs attention")
-                    color: row.ok ? "#7ee08a" : "#ff9a9a"
+                    color: row.ok ? win.success : win.danger
                     font.pixelSize: 13
                 }
             }
@@ -223,7 +252,7 @@ ApplicationWindow {
     Platform.SystemTrayIcon {
         visible: true
         icon.source: tray.iconUrl
-        tooltip: "reverseuno: " + win.stateWord(backend.state)
+        tooltip: "reverseuno: " + win.stateText
         onActivated: function (reason) {
             if (reason === Platform.SystemTrayIcon.Trigger)
                 win.toggleWindow()
@@ -275,14 +304,26 @@ ApplicationWindow {
                     implicitWidth: stateLabel.implicitWidth + 28
                     implicitHeight: 32
                     radius: Math.min(16, theme.radius)
-                    color: backend.state === "error" ? "#3a1d1d" : (win.listening ? theme.accent : win.card)
-                    border.color: backend.state === "error" ? win.danger : (win.listening ? theme.accent : win.line)
+                    color: backend.state === "error" ? Qt.alpha(win.danger, 0.20)
+                        : win.listening ? theme.accent
+                        : backend.state === "inserting" ? Qt.alpha(win.warning, 0.22)
+                        : backend.state === "transcribing" ? Qt.alpha(win.accentColor, 0.18)
+                        : win.card
+                    border.color: backend.state === "error" ? win.danger
+                        : win.listening ? theme.accent
+                        : backend.state === "inserting" ? win.warning
+                        : backend.state === "transcribing" ? theme.accent
+                        : win.line
                     Label {
                         id: stateLabel
                         anchors.centerIn: parent
-                        text: win.stateWord(backend.state)
+                        text: win.stateText
                         font.bold: true
-                        color: win.listening ? theme.accentForeground : (backend.state === "error" ? win.danger : "white")
+                        color: win.listening ? theme.accentForeground
+                            : backend.state === "error" ? win.danger
+                            : backend.state === "inserting" ? win.warning
+                            : backend.state === "transcribing" ? theme.accent
+                            : win.fg
                     }
                 }
                 Button {
@@ -302,33 +343,45 @@ ApplicationWindow {
                 id: banner
                 Layout.fillWidth: true
                 visible: backend.problems.length > 0 || backend.error.length > 0
-                implicitHeight: bannerColumn.implicitHeight + 24
+                implicitHeight: bannerRow.implicitHeight + 24
                 radius: Math.min(8, theme.radius)
-                color: "#2a1717"
+                color: Qt.alpha(win.danger, 0.14)
                 border.color: win.danger
-                Column {
-                    id: bannerColumn
+                RowLayout {
+                    id: bannerRow
                     anchors.left: parent.left
                     anchors.right: parent.right
                     anchors.top: parent.top
                     anchors.margins: 12
-                    spacing: 6
-                    Label {
-                        width: parent.width
-                        visible: backend.error.length > 0 && backend.problems.indexOf(backend.error) < 0
-                        text: backend.error
-                        wrapMode: Text.WordWrap
-                        font.bold: true
-                        color: "#ffb4b4"
-                    }
-                    Repeater {
-                        model: backend.problems
+                    spacing: 12
+                    Column {
+                        id: bannerColumn
+                        Layout.fillWidth: true
+                        spacing: 6
                         Label {
-                            width: bannerColumn.width
-                            text: modelData
+                            width: parent.width
+                            visible: backend.error.length > 0 && backend.problems.indexOf(backend.error) < 0
+                            text: backend.error
                             wrapMode: Text.WordWrap
-                            color: "#ffb4b4"
+                            font.bold: true
+                            color: win.danger
                         }
+                        Repeater {
+                            model: backend.problems
+                            Label {
+                                width: bannerColumn.width
+                                text: modelData
+                                wrapMode: Text.WordWrap
+                                color: win.danger
+                            }
+                        }
+                    }
+                    Button {
+                        visible: backend.error.length > 0 && backend.problems.indexOf(backend.error) < 0
+                        text: qsTr("Dismiss")
+                        flat: true
+                        Layout.alignment: Qt.AlignTop
+                        onClicked: backend.clearError()
                     }
                 }
             }
@@ -361,10 +414,10 @@ ApplicationWindow {
                             spacing: 3
                             visible: win.listening
                             Repeater {
-                                model: backend.levels
+                                model: 48
                                 Rectangle {
                                     width: Math.max(2, (waveform.width - 28 - 47 * 3) / 48)
-                                    height: Math.max(4, modelData * 84)
+                                    height: Math.max(4, (backend.levels[index] || 0) * 84)
                                     radius: Math.min(3, theme.radius)
                                     color: theme.accent
                                     anchors.verticalCenter: parent.verticalCenter
@@ -379,6 +432,7 @@ ApplicationWindow {
                             wrapMode: Text.WordWrap
                             color: win.dim
                             text: backend.state === "transcribing" ? qsTr("Transcribing…")
+                                : backend.state === "inserting" ? qsTr("Inserting…")
                                 : backend.notice.length > 0 ? backend.notice
                                 : qsTr("Press Space, or hold your push-to-talk key, and speak")
                         }
@@ -424,7 +478,7 @@ ApplicationWindow {
                                     selectByMouse: true
                                     textFormat: TextEdit.PlainText
                                     wrapMode: TextEdit.Wrap
-                                    color: "white"
+                                    color: win.fg
                                     selectionColor: theme.accent
                                     selectedTextColor: theme.accentForeground
                                     font.pixelSize: 17
@@ -446,7 +500,7 @@ ApplicationWindow {
                             background: Rectangle {
                                 implicitHeight: 40
                                 radius: Math.min(8, theme.radius)
-                                color: primary.enabled ? theme.accent : "#2a2a2f"
+                                color: primary.enabled ? theme.accent : win.line
                                 opacity: primary.down ? 0.8 : 1
                             }
                             contentItem: Label {
@@ -508,11 +562,18 @@ ApplicationWindow {
                             spacing: 6
                             model: backend.history
                             delegate: Rectangle {
+                                id: historyItem
                                 width: ListView.view.width
                                 height: entry.implicitHeight + 16
                                 radius: Math.min(6, theme.radius)
-                                color: hover.hovered ? "#202025" : "transparent"
-                                border.color: win.line
+                                color: hover.hovered || historyItem.activeFocus ? Qt.alpha(win.fg, 0.08) : "transparent"
+                                border.color: historyItem.activeFocus ? theme.accent : win.line
+                                activeFocusOnTab: true
+                                Accessible.role: Accessible.Button
+                                Accessible.name: qsTr("Copy transcript: %1").arg(modelData)
+                                Keys.onReturnPressed: backend.copyText(modelData)
+                                Keys.onEnterPressed: backend.copyText(modelData)
+                                Keys.onSpacePressed: backend.copyText(modelData)
                                 HoverHandler { id: hover }
                                 TapHandler { onTapped: backend.copyText(modelData) }
                                 Label {
@@ -538,6 +599,23 @@ ApplicationWindow {
             }
         }
 
+        // Backdrop scrim for Settings and Setup drawers: clicks outside dismiss.
+        Rectangle {
+            anchors.fill: parent
+            z: 4
+            visible: win.settingsVisible || win.setupVisible
+            color: "#80000000"
+            MouseArea {
+                anchors.fill: parent
+                onClicked: {
+                    if (win.setupVisible)
+                        win.openSetup(false)
+                    else if (win.settingsVisible)
+                        win.openSettings(false)
+                }
+            }
+        }
+
         // Settings slide in over the right edge.
         Rectangle {
             id: settingsPanel
@@ -547,7 +625,7 @@ ApplicationWindow {
             anchors.bottom: parent.bottom
             anchors.right: parent.right
             width: Math.min(parent.width, 380)
-            color: "#131316"
+            color: win.drawer
             border.color: win.line
 
             Flickable {
@@ -555,11 +633,13 @@ ApplicationWindow {
                 anchors.margins: 20
                 contentHeight: settingsColumn.implicitHeight
                 clip: true
+                boundsBehavior: Flickable.StopAtBounds
+                ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
 
                 ColumnLayout {
                     id: settingsColumn
                     width: parent.width
-                    spacing: 16
+                    spacing: 12
 
                     RowLayout {
                         Layout.fillWidth: true
@@ -604,26 +684,45 @@ ApplicationWindow {
                             : qsTr("No key saved")
                     }
 
+                    Label { text: qsTr("Language"); color: win.dim; font.pixelSize: 13 }
                     ComboBox {
+                        id: langCombo
                         Layout.fillWidth: true
                         model: win.languages
                         textRole: "text"
-                        currentIndex: win.indexOfCode(win.languages, backend.language)
+                        onModelChanged: currentIndex = win.indexOfCode(win.languages, backend.language)
                         onActivated: function (index) { backend.language = win.languages[index].code }
+                        Binding on currentIndex { value: win.indexOfCode(win.languages, backend.language) }
                     }
+
+                    Label { text: qsTr("Insert mode"); color: win.dim; font.pixelSize: 13 }
                     ComboBox {
+                        id: modeCombo
                         Layout.fillWidth: true
                         model: win.modes
                         textRole: "text"
-                        currentIndex: win.indexOfCode(win.modes, backend.insertMode)
+                        onModelChanged: currentIndex = win.indexOfCode(win.modes, backend.insertMode)
                         onActivated: function (index) { backend.insertMode = win.modes[index].code }
+                        Binding on currentIndex { value: win.indexOfCode(win.modes, backend.insertMode) }
                     }
+
+                    Label { text: qsTr("Microphone"); color: win.dim; font.pixelSize: 13 }
                     ComboBox {
+                        id: settingsMicCombo
                         Layout.fillWidth: true
-                        model: [qsTr("Default microphone")].concat(backend.microphones)
-                        currentIndex: Math.max(0, backend.microphones.indexOf(backend.microphone) + 1)
-                        onActivated: function (index) { backend.microphone = index === 0 ? "" : backend.microphones[index - 1] }
+                        model: win.micModel
+                        onModelChanged: currentIndex = win.micCurrentIndex
+                        onActivated: function (index) { win.selectMicrophone(index) }
+                        Binding on currentIndex { value: win.micCurrentIndex }
                     }
+
+                    Switch {
+                        Layout.fillWidth: true
+                        text: qsTr("Show floating HUD")
+                        checked: backend.showHud
+                        onToggled: backend.showHud = checked
+                    }
+
                     Label {
                         Layout.fillWidth: true
                         wrapMode: Text.WordWrap
@@ -643,7 +742,7 @@ ApplicationWindow {
             anchors.bottom: parent.bottom
             anchors.right: parent.right
             width: Math.min(parent.width, 600)
-            color: "#131316"
+            color: win.drawer
             border.color: win.line
 
             Flickable {
@@ -653,6 +752,7 @@ ApplicationWindow {
                 contentHeight: setupColumn.implicitHeight
                 clip: true
                 boundsBehavior: Flickable.StopAtBounds
+                ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
 
                 ColumnLayout {
                     id: setupColumn
@@ -697,15 +797,17 @@ ApplicationWindow {
 
                     SetupRow {
                         title: qsTr("Microphone")
-                        ok: backend.microphoneFound
+                        ok: backend.microphoneFound && !win.micDisconnected
                         detail: backend.microphoneFound ? qsTr("Pick which microphone to use.")
                             : qsTr("No microphone found. Plug one in and check the PipeWire settings.")
                         ComboBox {
+                            id: setupMicCombo
                             Layout.fillWidth: true
-                            visible: backend.microphones.length > 0
-                            model: [qsTr("Default microphone")].concat(backend.microphones)
-                            currentIndex: Math.max(0, backend.microphones.indexOf(backend.microphone) + 1)
-                            onActivated: function (index) { backend.microphone = index === 0 ? "" : backend.microphones[index - 1] }
+                            visible: backend.microphones.length > 0 || win.micDisconnected
+                            model: win.micModel
+                            onModelChanged: currentIndex = win.micCurrentIndex
+                            onActivated: function (index) { win.selectMicrophone(index) }
+                            Binding on currentIndex { value: win.micCurrentIndex }
                         }
                     }
 
@@ -721,7 +823,7 @@ ApplicationWindow {
                                 Layout.fillWidth: true
                                 implicitHeight: command.implicitHeight + 16
                                 radius: Math.min(6, theme.radius)
-                                color: "#0e0e10"
+                                color: theme.background
                                 border.color: win.line
                                 TextEdit {
                                     id: command
@@ -731,7 +833,7 @@ ApplicationWindow {
                                     selectByMouse: true
                                     textFormat: TextEdit.PlainText
                                     wrapMode: TextEdit.Wrap
-                                    color: "white"
+                                    color: win.fg
                                     selectionColor: theme.accent
                                     selectedTextColor: theme.accentForeground
                                     font.family: "monospace"
@@ -758,7 +860,7 @@ ApplicationWindow {
                                 visible: backend.hotkeyMessage.length > 0
                                 text: backend.hotkeyMessage
                                 wrapMode: Text.WrapAnywhere
-                                color: backend.hotkeyFailed ? "#ffb4b4" : win.dim
+                                color: backend.hotkeyFailed ? win.danger : win.dim
                                 font.pixelSize: 13
                             }
                         }
@@ -780,7 +882,7 @@ ApplicationWindow {
                                 visible: backend.autostartMessage.length > 0
                                 text: backend.autostartMessage
                                 wrapMode: Text.WrapAnywhere
-                                color: backend.autostartFailed ? "#ffb4b4" : win.dim
+                                color: backend.autostartFailed ? win.danger : win.dim
                                 font.pixelSize: 13
                             }
                         }
@@ -828,11 +930,18 @@ ApplicationWindow {
                     Label { text: qsTr("Open or close settings"); Layout.fillWidth: true; wrapMode: Text.WordWrap }
                     Label { text: "?"; color: theme.accent; font.bold: true }
                     Label { text: qsTr("Show or hide this help"); Layout.fillWidth: true; wrapMode: Text.WordWrap }
-                    Label { text: "Q / Esc"; color: theme.accent; font.bold: true }
+                    Label { text: "Q"; color: theme.accent; font.bold: true }
                     Label { text: qsTr("Quit reverseuno"); Layout.fillWidth: true; wrapMode: Text.WordWrap }
+                    Label { text: "Esc"; color: theme.accent; font.bold: true }
+                    Label { text: qsTr("Cancel or hide window"); Layout.fillWidth: true; wrapMode: Text.WordWrap }
                 }
             }
         }
+    }
+
+    Hud {
+        id: hud
+        onOpenRequested: win.showWindow()
     }
 
     Dialog {

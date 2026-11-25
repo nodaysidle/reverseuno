@@ -9,7 +9,7 @@ arch=('x86_64' 'aarch64')
 url='https://github.com/nodaysidle/reverseuno'
 license=('MIT')
 depends=('qt6-base' 'qt6-declarative' 'qt6-multimedia' 'qt6-svg' 'qt6-wayland' 'qt6-websockets'
-         'ffmpeg' 'wl-clipboard' 'wtype' 'hyprland')
+         'layer-shell-qt' 'ffmpeg' 'wl-clipboard' 'wtype' 'hyprland')
 makedepends=('gcc' 'make')
 options=('!debug')
 source=()

@@ -46,8 +46,14 @@ QString MicCapture::start(const QString &deviceDescription) {
 void MicCapture::stop() {
     if (!m_source)
         return;
+    if (m_io) {
+        m_io->disconnect(this);
+        const QByteArray tail = m_io->readAll();
+        if (!tail.isEmpty())
+            emit pcm(tail);
+        m_io = nullptr;
+    }
     m_source->disconnect(this);
     m_source->stop();
-    m_io = nullptr;
     m_source.reset();
 }

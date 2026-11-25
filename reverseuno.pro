@@ -1,5 +1,11 @@
 QT += core gui qml quick quickcontrols2 multimedia network dbus svg websockets
 
+exists(/usr/include/LayerShellQt/window.h) {
+    DEFINES += HAVE_LAYERSHELLQT
+    INCLUDEPATH += /usr/include/LayerShellQt
+    LIBS += -lLayerShellQtInterface
+}
+
 CONFIG += c++17 release
 TARGET = reverseuno
 TEMPLATE = app
