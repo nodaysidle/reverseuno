@@ -426,7 +426,7 @@ private slots:
         QTest::addColumn<QString>("windowClass");
         QTest::addColumn<QString>("keys");
         for (const char *c : {"ghostty", "com.mitchellh.ghostty", "Alacritty", "kitty", "foot", "org.wezfurlong.wezterm",
-                              "XTerm", "org.kde.konsole", "Code", "code-oss", "Cursor", "dev.zed.Zed", "jetbrains-idea"})
+                              "XTerm", "org.kde.konsole", "dev.rockorager.monstar", "Code", "code-oss", "Cursor", "dev.zed.Zed", "jetbrains-idea"})
             QTest::newRow(c) << c << "shift-insert";
         for (const char *c : {"firefox", "chromium", "barcode-scanner", "org.gnome.Nautilus", "", "telegramdesktop"})
             QTest::newRow(c[0] ? c : "empty") << c << "ctrl-v";

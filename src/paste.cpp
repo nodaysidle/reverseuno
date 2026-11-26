@@ -61,7 +61,7 @@ bool readText(QString *text) {
 QString Paste::keysFor(const QString &windowClass) {
     // Whole words of the window class, so "code" does not match "barcode".
     static const QRegularExpression terminalOrEditor(
-        "(^|[^a-z0-9])(ghostty|alacritty|kitty|foot|wezterm|xterm|konsole|code|cursor|zed|windsurf|jetbrains|idea|pycharm|"
+        "(^|[^a-z0-9])(ghostty|monstar|alacritty|kitty|foot|wezterm|xterm|konsole|code|cursor|zed|windsurf|jetbrains|idea|pycharm|"
         "webstorm|goland|clion)([^a-z0-9]|$)");
     return terminalOrEditor.match(windowClass.toLower()).hasMatch() ? "shift-insert" : "ctrl-v";
 }
