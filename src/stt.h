@@ -25,8 +25,10 @@ constexpr int kBytesPerMs = kSampleRate * 2 / 1000; // mono int16
 QString model();
 QString batchUrl();  // REVERSEUNO_STT_URL overrides the Deepgram endpoint (tests)
 QString streamUrl(); // REVERSEUNO_STT_WS_URL likewise
-QUrl buildBatchUrl(const QString &base, const QString &language);
-QUrl buildStreamUrl(const QString &base, const QString &language);
+// keyterms: words Nova-3 should favour. Only sent with an explicit language.
+QUrl buildBatchUrl(const QString &base, const QString &language, const QStringList &keyterms = {});
+QUrl buildStreamUrl(const QString &base, const QString &language, const QStringList &keyterms = {});
+QString cleanupUrl(); // REVERSEUNO_CLEANUP_URL overrides the OpenRouter endpoint (tests)
 QByteArray wav(const QByteArray &pcm, int sampleRate = kSampleRate);
 }
 
@@ -36,7 +38,7 @@ class Stt : public QObject {
 public:
     explicit Stt(const QString &baseUrl = {}, QObject *parent = nullptr);
     ~Stt() override;
-    void transcribe(const QByteArray &wav, const QString &key, const QString &language);
+    void transcribe(const QByteArray &wav, const QString &key, const QString &language, const QStringList &keyterms = {});
     void abort(); // finished() is not emitted for an aborted request
     bool busy() const { return !m_reply.isNull(); }
 
@@ -49,13 +51,33 @@ private:
     QPointer<QNetworkReply> m_reply;
 };
 
+// Optional second pass: a language model fixes misheard words in the transcript.
+// Only the text is sent, never audio. finished() always follows run() unless
+// aborted; any failure gives the transcript back unchanged.
+class Cleanup : public QObject {
+    Q_OBJECT
+public:
+    explicit Cleanup(const QString &url = {}, QObject *parent = nullptr);
+    ~Cleanup() override;
+    void run(const QString &text, const QString &key, const QStringList &vocabulary);
+    void abort();
+
+signals:
+    void finished(const QString &text);
+
+private:
+    QString m_url;
+    QNetworkAccessManager m_network;
+    QPointer<QNetworkReply> m_reply;
+};
+
 // A live session: frames are queued until the socket opens, then flushed.
 class SttStream : public QObject {
     Q_OBJECT
 public:
     explicit SttStream(const QString &baseUrl = {}, QObject *parent = nullptr);
     ~SttStream() override;
-    void start(const QString &key, const QString &language);
+    void start(const QString &key, const QString &language, const QStringList &keyterms = {});
     void sendPcm(const QByteArray &pcm);
     // Sends CloseStream and waits for Metadata, at most 2.5 s; finished() always follows.
     void finish();

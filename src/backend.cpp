@@ -18,7 +18,7 @@ constexpr int kHistoryLimit = 50;
 }
 
 Backend::Backend(const BackendOptions &options, QObject *parent)
-    : QObject(parent), m_options(options), m_stt(options.sttUrl, this) {
+    : QObject(parent), m_options(options), m_stt(options.sttUrl, this), m_cleanup(options.cleanupUrl, this) {
     if (m_options.configPath.isEmpty())
         m_options.configPath = Config::defaultPath();
     if (!m_options.activeWindow)
@@ -52,6 +52,10 @@ Backend::Backend(const BackendOptions &options, QObject *parent)
         fail(reason);
     });
     connect(&m_stt, &Stt::finished, this, &Backend::onSttResult);
+    connect(&m_cleanup, &Cleanup::finished, this, [this](const QString &text) {
+        if (m_state == "transcribing")
+            deliver(text);
+    });
 
     m_pool.setMaxThreadCount(1);
     m_limit.setSingleShot(true);
@@ -194,6 +198,26 @@ void Backend::setShowHud(bool show) {
     emit settingsChanged();
 }
 
+void Backend::setCleanup(bool on) {
+    if (on == m_config.cleanup)
+        return;
+    m_config.cleanup = on;
+    saveConfig();
+    emit settingsChanged();
+}
+
+void Backend::setVocabulary(const QString &words) {
+    QStringList list;
+    for (const QString &word : words.split(',', Qt::SkipEmptyParts))
+        if (!word.trimmed().isEmpty() && !list.contains(word.trimmed()))
+            list << word.trimmed();
+    if (list == m_config.vocabulary)
+        return;
+    m_config.vocabulary = list;
+    saveConfig();
+    emit settingsChanged();
+}
+
 void Backend::setApiKey(const QString &key) {
     m_config.apiKey = key.trimmed();
     saveConfig();
@@ -236,7 +260,7 @@ bool Backend::start() {
         m_interim = text;
         emit interimChanged();
     });
-    m_stream->start(m_config.effectiveKey(), m_config.language);
+    m_stream->start(m_config.effectiveKey(), m_config.language, m_config.vocabulary);
     m_limit.start(m_options.maxRecordingMs);
     setState("listening");
     return true;
@@ -303,7 +327,7 @@ bool Backend::stop() {
             // No text from the socket (it failed, or heard nothing): the whole
             // clip is still in memory, so send it in one request.
             if (result.ok)
-                deliver(result.text);
+                polish(result.text);
             else
                 runBatch();
         });
@@ -318,7 +342,7 @@ bool Backend::stop() {
 void Backend::runBatch() {
     const QByteArray wav = SttConfig::wav(m_pcm);
     m_pcm.clear();
-    m_stt.transcribe(wav, m_config.effectiveKey(), m_config.language);
+    m_stt.transcribe(wav, m_config.effectiveKey(), m_config.language, m_config.vocabulary);
 }
 
 void Backend::onSttResult(const SttResult &result) {
@@ -334,8 +358,16 @@ void Backend::onSttResult(const SttResult &result) {
         setNotice(tr("No speech heard"));
         setState("idle");
     } else {
-        deliver(result.text);
+        polish(result.text);
     }
+}
+
+void Backend::polish(const QString &text) {
+    m_pcm.clear();
+    if (m_config.cleanup && !Config::cleanupKey().isEmpty())
+        m_cleanup.run(text, Config::cleanupKey(), m_config.vocabulary);
+    else
+        deliver(text);
 }
 
 void Backend::deliver(const QString &text) {
@@ -426,6 +458,7 @@ bool Backend::cancel() {
     endListening();
     discardStream();
     m_stt.abort();
+    m_cleanup.abort();
     m_pcm.clear();
     m_interim.clear();
     emit interimChanged();

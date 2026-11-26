@@ -288,12 +288,13 @@ struct Rig {
     QList<Insert> inserts;
     std::unique_ptr<Backend> backend;
 
-    explicit Rig(bool wsUp = false, bool httpUp = true, int maxRecordingMs = 5 * 60 * 1000) {
+    explicit Rig(bool wsUp = false, bool httpUp = true, int maxRecordingMs = 5 * 60 * 1000, const QString &cleanupUrl = {}) {
         BackendOptions options;
         options.configPath = dir.path() + "/config/config.json";
         options.sttUrl = httpUp ? http.url() : kDeadHttp;
         options.sttWsUrl = wsUp ? ws.url() : kDeadWs;
         options.settleMs = 0;
+        options.cleanupUrl = cleanupUrl;
         options.maxRecordingMs = maxRecordingMs;
         options.capture = &capture;
         options.activeWindow = [] { return Paste::Window{"0xabc", "kitty", "shell"}; };
@@ -992,6 +993,31 @@ private slots:
         QVERIFY(rig.http.requests[0].line.contains("language=sl"));
         QCOMPARE(rig.http.requests[0].headers.value("authorization"), QByteArray("Token test-key"));
         QCOMPARE(rig.http.requests[0].body.size(), 44 + 32000);
+    }
+
+    void cleanupPassRewritesTheTranscriptAndFailsOpen() {
+        qputenv("OPENROUTER_API_KEY", "or-key");
+        for (const int status : {200, 500}) {
+            HttpFake fixer;
+            fixer.status = status;
+            fixer.body = R"({"choices":[{"message":{"content":"Hello, nodaysidle."}}]})";
+            Rig rig(false, true, 5 * 60 * 1000, fixer.url());
+            rig.backend->setLanguage("en");
+            rig.backend->setCleanup(true);
+            rig.backend->setVocabulary("nodaysidle, Hyprland");
+            QVERIFY(rig.backend->start());
+            rig.speak(1000);
+            QVERIFY(rig.backend->stop());
+            QTRY_COMPARE_WITH_TIMEOUT(rig.backend->state(), QString("done"), 8000);
+            QCOMPARE(rig.inserts.size(), 1);
+            QCOMPARE(rig.inserts[0].text, QString(status == 200 ? "Hello, nodaysidle." : "hello world"));
+            QVERIFY(rig.http.requests[0].line.contains("keyterm=nodaysidle&keyterm=Hyprland"));
+            QCOMPARE(fixer.requests.size(), 1);
+            QCOMPARE(fixer.requests[0].headers.value("authorization"), QByteArray("Bearer or-key"));
+            QVERIFY(fixer.requests[0].body.contains("nodaysidle, Hyprland"));
+            QVERIFY(fixer.requests[0].body.contains("hello world"));
+        }
+        QVERIFY(!SttConfig::buildStreamUrl("wss://x/v1/listen", "auto", {"a"}).toString().contains("keyterm"));
     }
 
     void streamingPathNeedsNoBatchRequest() {

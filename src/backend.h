@@ -19,6 +19,7 @@
 struct BackendOptions {
     QString configPath;       // default ~/.config/reverseuno/config.json
     QString sttUrl, sttWsUrl; // default: Deepgram (or REVERSEUNO_STT_URL / _WS_URL)
+    QString cleanupUrl;       // default: OpenRouter (or REVERSEUNO_CLEANUP_URL)
     int maxRecordingMs = 5 * 60 * 1000;
     int minRecordingMs = 250;
     int settleMs = 180; // let the push-to-talk key come up before synthetic keys
@@ -46,6 +47,10 @@ class Backend : public QObject {
     Q_PROPERTY(QString language READ language WRITE setLanguage NOTIFY settingsChanged)
     Q_PROPERTY(QString insertMode READ insertMode WRITE setInsertMode NOTIFY settingsChanged)
     Q_PROPERTY(bool showHud READ showHud WRITE setShowHud NOTIFY settingsChanged)
+    Q_PROPERTY(bool cleanup READ cleanup WRITE setCleanup NOTIFY settingsChanged)
+    Q_PROPERTY(bool cleanupAvailable READ cleanupAvailable CONSTANT)
+    // Comma-separated in the window.
+    Q_PROPERTY(QString vocabulary READ vocabulary WRITE setVocabulary NOTIFY settingsChanged)
     Q_PROPERTY(bool hasKey READ hasKey NOTIFY keyChanged)
     Q_PROPERTY(bool keyFromEnvironment READ keyFromEnvironment NOTIFY keyChanged)
     Q_PROPERTY(QString version READ version CONSTANT)
@@ -80,6 +85,9 @@ public:
     QString language() const { return m_config.language; }
     QString insertMode() const { return m_config.insertMode; }
     bool showHud() const { return m_config.showHud; }
+    bool cleanup() const { return m_config.cleanup; }
+    bool cleanupAvailable() const { return !Config::cleanupKey().isEmpty(); }
+    QString vocabulary() const { return m_config.vocabulary.join(", "); }
     bool hasKey() const { return !m_config.effectiveKey().isEmpty(); }
     bool keyFromEnvironment() const { return Config::keyFromEnvironment(); }
     QString version() const;
@@ -100,6 +108,8 @@ public:
     void setLanguage(const QString &code);
     void setInsertMode(const QString &mode);
     void setShowHud(bool show);
+    void setCleanup(bool on);
+    void setVocabulary(const QString &words);
 
     // Starts a session. False when one is already running ("busy"), the key or
     // the microphone is missing; failureReason() says which.
@@ -161,6 +171,8 @@ private:
     void endListening();
     void discardStream();
     void runBatch();
+    // Runs the optional cleanup pass, then deliver().
+    void polish(const QString &text);
     void deliver(const QString &text);
     void dispatchInsert(quint64 gen, const QString &text, const QString &mode, const Paste::Window &target);
     void onInsertFinished(quint64 gen, const Paste::Result &result);
@@ -174,6 +186,7 @@ private:
     std::unique_ptr<MicCapture> m_mic;
     Capture *m_capture = nullptr;
     Stt m_stt;
+    Cleanup m_cleanup;
     QPointer<SttStream> m_stream;
     QTimer m_limit, m_restoreTimer, m_settleTimer;
     QThreadPool m_pool;

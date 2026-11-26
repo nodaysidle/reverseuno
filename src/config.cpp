@@ -4,6 +4,7 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QSaveFile>
@@ -11,6 +12,8 @@
 QString Config::defaultPath() { return QDir::homePath() + "/.config/reverseuno/config.json"; }
 
 bool Config::keyFromEnvironment() { return !qEnvironmentVariable("DEEPGRAM_API_KEY").trimmed().isEmpty(); }
+
+QString Config::cleanupKey() { return qEnvironmentVariable("OPENROUTER_API_KEY").trimmed(); }
 
 QString Config::effectiveKey() const {
     const QString env = qEnvironmentVariable("DEEPGRAM_API_KEY").trimmed();
@@ -37,6 +40,10 @@ Config Config::load(const QString &path) {
     config.insertMode = object.value("insertMode").toString(config.insertMode);
     config.microphone = object.value("microphone").toString();
     config.showHud = object.value("showHud").toBool(true);
+    config.cleanup = object.value("cleanup").toBool(false);
+    for (const QJsonValue &word : object.value("vocabulary").toArray())
+        if (!word.toString().trimmed().isEmpty())
+            config.vocabulary << word.toString().trimmed();
     if (config.insertMode != "paste" && config.insertMode != "type" && config.insertMode != "copy")
         config.insertMode = "paste";
     return config;
@@ -52,6 +59,10 @@ QString Config::save(const QString &path) const {
         object.insert("apiKey", apiKey);
     if (!microphone.isEmpty())
         object.insert("microphone", microphone);
+    if (cleanup)
+        object.insert("cleanup", true);
+    if (!vocabulary.isEmpty())
+        object.insert("vocabulary", QJsonArray::fromStringList(vocabulary));
 
     QSaveFile file(path);
     if (!file.open(QIODevice::WriteOnly))

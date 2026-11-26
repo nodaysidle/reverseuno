@@ -723,6 +723,32 @@ ApplicationWindow {
                         onToggled: backend.showHud = checked
                     }
 
+                    Switch {
+                        Layout.fillWidth: true
+                        text: qsTr("Fix misheard words")
+                        enabled: backend.cleanupAvailable
+                        checked: backend.cleanup
+                        onToggled: backend.cleanup = checked
+                    }
+                    Label {
+                        Layout.fillWidth: true
+                        wrapMode: Text.WordWrap
+                        color: win.dim
+                        font.pixelSize: 13
+                        text: backend.cleanupAvailable
+                            ? qsTr("Sends the transcript text (never audio) to OpenRouter and adds about a second.")
+                            : qsTr("Needs OPENROUTER_API_KEY in the environment.")
+                    }
+
+                    Label { text: qsTr("Vocabulary"); color: win.dim; font.pixelSize: 13 }
+                    TextField {
+                        Layout.fillWidth: true
+                        placeholderText: qsTr("Words to spell exactly, separated by commas")
+                        selectByMouse: true
+                        text: backend.vocabulary
+                        onEditingFinished: backend.vocabulary = text
+                    }
+
                     Label {
                         Layout.fillWidth: true
                         wrapMode: Text.WordWrap
