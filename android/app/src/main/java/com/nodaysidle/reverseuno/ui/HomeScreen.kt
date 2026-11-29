@@ -4,6 +4,7 @@ import android.Manifest
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -100,18 +101,19 @@ import java.time.format.DateTimeFormatter
 import java.time.format.FormatStyle
 import java.util.Locale
 
-private fun number(value: Int): String = NumberFormat.getInstance().format(value)
-private fun timeOf(millis: Long): String =
-    DateTimeFormatter.ofLocalizedTime(FormatStyle.SHORT).format(Instant.ofEpochMilli(millis).atZone(ZoneId.systemDefault()))
-private fun dateOf(millis: Long): String = DateTimeFormatter.ofPattern("EEE, MMM d").format(dayOf(millis))
+private val TimeFmt: DateTimeFormatter = DateTimeFormatter.ofLocalizedTime(FormatStyle.SHORT)
+private val DateFmt: DateTimeFormatter = DateTimeFormatter.ofPattern("EEE, MMM d")
+private val DayFmt: DateTimeFormatter = DateTimeFormatter.ofPattern("EEEE, MMMM d")
 
-private fun dayLabel(day: LocalDate): String {
-    val today = LocalDate.now()
-    return when (day) {
-        today -> "Today"
-        today.minusDays(1) -> "Yesterday"
-        else -> DateTimeFormatter.ofPattern("EEEE, MMMM d").format(day)
-    }
+private fun number(value: Int): String = NumberFormat.getInstance().format(value)
+private fun timeOf(millis: Long, zone: ZoneId = ZoneId.systemDefault()): String =
+    TimeFmt.format(Instant.ofEpochMilli(millis).atZone(zone))
+private fun dateOf(millis: Long): String = DateFmt.format(dayOf(millis))
+
+private fun dayLabel(day: LocalDate, today: LocalDate = LocalDate.now()): String = when (day) {
+    today -> "Today"
+    today.minusDays(1) -> "Yesterday"
+    else -> DayFmt.format(day)
 }
 
 private fun duration(ms: Long): String {
@@ -153,6 +155,9 @@ private fun weeklySeries(history: List<DictationEntry>, days: List<LocalDate>): 
 @Composable
 fun HomeScreen(data: StoreData, navigate: (Page) -> Unit) {
     val context = LocalContext.current
+    val clipboard = LocalClipboardManager.current
+    val zone = remember { ZoneId.systemDefault() }
+    val today = remember { LocalDate.now() }
     var query by remember { mutableStateOf("") }
     var filter by remember { mutableStateOf(HistoryFilter.ALL) }
     var openId by remember { mutableStateOf<String?>(null) }
@@ -161,15 +166,17 @@ fun HomeScreen(data: StoreData, navigate: (Page) -> Unit) {
         tick++
         onPauseOrDispose {}
     }
+    val keyVersion by KeyVault.version.collectAsState()
     val micOn = remember(tick) { SystemSetup.hasMic(context) }
     val a11yOn = remember(tick) { SystemSetup.isAccessibilityOn(context) }
-    val keyOn = remember(tick) {
-        KeyVault.get(context, Secret.DEEPGRAM).isNotBlank()
+    val keyOn = remember(tick, keyVersion) {
+        KeyVault.getCached(context, Secret.DEEPGRAM).isNotBlank()
     }
     val micLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { tick++ }
     val askMic = { micLauncher.launch(Manifest.permission.RECORD_AUDIO) }
 
     val dictation by HubDictation.state.collectAsState()
+    val retrying by HistoryRetry.running.collectAsState()
     val needle = query.trim().lowercase()
     val notTranscribed = remember(data.history) { filterHistory(data.history, HistoryFilter.NOT_TRANSCRIBED).size }
     // The filter disappears with the last failed dictation; fall back to everything.
@@ -192,7 +199,7 @@ fun HomeScreen(data: StoreData, navigate: (Page) -> Unit) {
         ) {
             // The bubble is an accessibility overlay now, so "display over other apps" is optional.
             if (!micOn || !a11yOn || !keyOn) {
-                item("setup") {
+                item(key = "setup", contentType = "setup") {
                     SetupCard(
                         micOn, a11yOn, keyOn,
                         askMic,
@@ -201,7 +208,7 @@ fun HomeScreen(data: StoreData, navigate: (Page) -> Unit) {
                     )
                 }
             }
-            item("status") {
+            item(key = "status", contentType = "status") {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     BubbleStatus(live = a11yOn && data.settings.bubble.enabled, a11yOn = a11yOn)
                     if (dictation.phase != HubPhase.IDLE && dictation.message.isNotBlank()) {
@@ -209,14 +216,14 @@ fun HomeScreen(data: StoreData, navigate: (Page) -> Unit) {
                     }
                 }
             }
-            item("search") {
+            item(key = "search", contentType = "search") {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Input(query, { query = it }, "Search", Modifier.weight(1f), shape = Pill, leading = Lucide.Search)
                     if (query.isNotEmpty()) IconBtn(Lucide.X, "Clear search", { query = "" })
                 }
             }
             if (notTranscribed > 0) {
-                item("filter") {
+                item(key = "filter", contentType = "filter") {
                     Segmented(
                         activeFilter,
                         listOf(HistoryFilter.ALL to "All", HistoryFilter.NOT_TRANSCRIBED to "Not transcribed · $notTranscribed"),
@@ -224,9 +231,9 @@ fun HomeScreen(data: StoreData, navigate: (Page) -> Unit) {
                     )
                 }
             }
-            items(data.suggestions.take(3), key = { "s" + it.id }) { SuggestionCard(it) }
+            items(data.suggestions.take(3), key = { "s" + it.id }, contentType = { "suggestion" }) { SuggestionCard(it, context) }
             if (groups.isEmpty()) {
-                item("empty") {
+                item(key = "empty", contentType = "empty") {
                     EmptyState(
                         Lucide.Mic,
                         if (needle.isNotEmpty()) "Nothing matches that search" else "No dictations yet",
@@ -238,18 +245,25 @@ fun HomeScreen(data: StoreData, navigate: (Page) -> Unit) {
                 }
             }
             for ((day, entries) in groups) {
-                item("g$day") {
-                    Text(dayLabel(day), style = Type.label, color = Tokens.muted, modifier = Modifier.padding(top = 10.dp, start = 4.dp))
+                item(key = "g$day", contentType = "day_header") {
+                    Text(dayLabel(day, today), style = Type.label, color = Tokens.muted, modifier = Modifier.padding(top = 10.dp, start = 4.dp))
                 }
-                items(entries, key = { it.id }) { entry ->
-                    HistoryRow(entry, onOpen = { openId = entry.id })
+                items(entries, key = { it.id }, contentType = { "history_row" }) { entry ->
+                    HistoryRow(
+                        entry = entry,
+                        inFlight = entry.id in retrying,
+                        zone = zone,
+                        context = context,
+                        clipboard = clipboard,
+                        onOpen = { openId = entry.id },
+                    )
                 }
             }
         }
         RecordButton(micOn, askMic, Modifier.align(Alignment.BottomEnd).padding(end = Gutter - 10.dp, bottom = 6.dp))
     }
 
-    val open = data.history.find { it.id == openId }
+    val open = remember(data.history, openId) { data.history.find { it.id == openId } }
     if (open != null) EntrySheet(open, data.suggestions) { openId = null }
 }
 
@@ -308,20 +322,15 @@ private fun BubbleStatus(live: Boolean, a11yOn: Boolean) {
 private fun RecordButton(micOn: Boolean, askMic: () -> Unit, modifier: Modifier) {
     val context = LocalContext.current
     val state by HubDictation.state.collectAsState()
-    val levels = remember { mutableStateListOf<Float>().apply { repeat(WAVEFORM_BARS) { add(0f) } } }
-    LaunchedEffect(state.level, state.phase) {
-        if (state.phase == HubPhase.LISTENING) {
-            levels.add(state.level)
-            if (levels.size > WAVEFORM_BARS) levels.removeAt(0)
-        }
-    }
     val bubble = when (state.phase) {
         HubPhase.LISTENING -> BubbleState.RECORDING
         HubPhase.WORKING -> BubbleState.PROCESSING
         else -> BubbleState.IDLE
     }
     DictationBubble(
-        bubble, levels, "",
+        bubble,
+        levelsProvider = { HubDictation.currentLevels() },
+        message = "",
         modifier = modifier
             .clip(RoundedCornerShape(24.dp))
             .clickable(
@@ -447,8 +456,7 @@ private fun WeekCard(week: List<Pair<LocalDate, Int>>, totalWords: Int) {
 }
 
 @Composable
-private fun SuggestionCard(s: Suggestion) {
-    val context = LocalContext.current
+private fun SuggestionCard(s: Suggestion, context: android.content.Context) {
     Card(Modifier.fillMaxWidth(), background = Tokens.lavender.copy(alpha = 0.12f), padding = PaddingValues(14.dp)) {
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             Icon(Lucide.Wand, null, Modifier.size(18.dp).padding(top = 2.dp), tint = Tokens.violet)
@@ -467,11 +475,14 @@ private fun SuggestionCard(s: Suggestion) {
 }
 
 @Composable
-private fun HistoryRow(entry: DictationEntry, onOpen: () -> Unit) {
-    val context = LocalContext.current
-    val clipboard = LocalClipboardManager.current
-    val retrying by HistoryRetry.running.collectAsState()
-    val inFlight = entry.id in retrying
+private fun HistoryRow(
+    entry: DictationEntry,
+    inFlight: Boolean,
+    zone: ZoneId,
+    context: android.content.Context,
+    clipboard: androidx.compose.ui.platform.ClipboardManager,
+    onOpen: () -> Unit,
+) {
     val waiting = entry.status != EntryStatus.DONE
     // Keyed by entry: a recycled row must not inherit another entry's open confirmation.
     var confirmDelete by remember(entry.id) { mutableStateOf(false) }
@@ -490,7 +501,7 @@ private fun HistoryRow(entry: DictationEntry, onOpen: () -> Unit) {
         }
         Text(body, style = Type.body, color = if (waiting) Tokens.inkSoft else Tokens.ink, maxLines = 3, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(end = 10.dp))
         Spacer(Modifier.height(6.dp))
-        Text("${timeOf(entry.createdAt)} · ${appLabel(context, entry)} · ${duration(entry.durationMs)}", style = Type.hint, color = Tokens.muted)
+        Text("${timeOf(entry.createdAt, zone)} · ${appLabel(context, entry)} · ${duration(entry.durationMs)}", style = Type.hint, color = Tokens.muted)
         Row(verticalAlignment = Alignment.CenterVertically) {
             Row(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 when (entry.status) {
@@ -504,22 +515,26 @@ private fun HistoryRow(entry: DictationEntry, onOpen: () -> Unit) {
                     }
                 }
             }
-            if (confirmDelete) {
-                // Deleting also removes the recording, which for a failed dictation is the only copy.
-                Btn("Cancel", { confirmDelete = false }, size = BtnSize.SM)
-                Spacer(Modifier.width(8.dp))
-                Btn("Delete", { Store.deleteHistory(entry.id); toast(context, "Dictation deleted") }, variant = BtnVariant.DANGER, size = BtnSize.SM)
-                Spacer(Modifier.width(10.dp))
-            } else {
-                if (waiting) {
-                    if (inFlight) IconBtn(Lucide.LoaderCircle, "Retrying", {})
-                    else if (entry.audioPath != null) IconBtn(Lucide.RotateCcw, "Retry", { HistoryRetry.retry(context, entry.id) { toast(context, it) } }, tint = Tokens.accent)
-                } else {
-                    IconBtn(Lucide.Copy, "Copy", { clipboard.setText(AnnotatedString(entry.text)); toast(context, "Copied to clipboard") })
-                    IconBtn(Lucide.Star, if (entry.flagged) "Unflag" else "Flag", { Store.updateHistory(entry.id) { it.copy(flagged = !it.flagged) } }, tint = if (entry.flagged) Tokens.accent else Tokens.inkSoft)
-                    IconBtn(Lucide.Pencil, "Edit", onOpen)
+            AnimatedContent(targetState = confirmDelete, label = "delete_confirm") { confirming ->
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (confirming) {
+                        // Deleting also removes the recording, which for a failed dictation is the only copy.
+                        Btn("Cancel", { confirmDelete = false }, size = BtnSize.SM)
+                        Spacer(Modifier.width(8.dp))
+                        Btn("Delete", { Store.deleteHistory(entry.id); toast(context, "Dictation deleted") }, variant = BtnVariant.DANGER, size = BtnSize.SM)
+                        Spacer(Modifier.width(10.dp))
+                    } else {
+                        if (waiting) {
+                            if (inFlight) IconBtn(Lucide.LoaderCircle, "Retrying", {})
+                            else if (entry.audioPath != null) IconBtn(Lucide.RotateCcw, "Retry", { HistoryRetry.retry(context, entry.id) { toast(context, it) } }, tint = BrandAccent)
+                        } else {
+                            IconBtn(Lucide.Copy, "Copy", { clipboard.setText(AnnotatedString(entry.text)); toast(context, "Copied to clipboard") })
+                            IconBtn(Lucide.Star, if (entry.flagged) "Unflag" else "Flag", { Store.updateHistory(entry.id) { it.copy(flagged = !it.flagged) } }, tint = if (entry.flagged) BrandAccent else Tokens.inkSoft)
+                            IconBtn(Lucide.Pencil, "Edit", onOpen)
+                        }
+                        IconBtn(Lucide.Trash2, "Delete", { confirmDelete = true }, tint = Tokens.red)
+                    }
                 }
-                IconBtn(Lucide.Trash2, "Delete", { confirmDelete = true }, tint = Tokens.red)
             }
         }
     }

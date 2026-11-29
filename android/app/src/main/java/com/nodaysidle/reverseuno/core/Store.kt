@@ -2,20 +2,30 @@ package com.nodaysidle.reverseuno.core
 
 import android.content.Context
 import android.util.Log
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.serialization.json.Json
 import java.io.File
 import java.util.UUID
+import java.util.concurrent.Executors
 
 /**
  * Port of src/main/store.ts: one JSON file holding settings, history, dictionary, snippets
  * and suggestions. The hub and the accessibility service share it in-process through [data].
+ *
+ * State updates apply immediately in memory while disk reads/writes and audio file deletions
+ * are serialized off the main thread on [ioExecutor] to prevent main-thread I/O stalls.
  */
 object Store {
     private const val TAG = "Store"
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true; prettyPrint = true }
-    private lateinit var file: File
+    private val ioExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "reverseuno-store-io").apply { isDaemon = true }
+    }
+    private val lock = Any()
+    @Volatile private var file: File? = null
+    private val loadedDeferred = CompletableDeferred<Unit>()
     private val state = MutableStateFlow(StoreData())
     val data: StateFlow<StoreData> get() = state
     val settings: Settings get() = state.value.settings
@@ -40,23 +50,36 @@ object Store {
     /** True while an unreadable store is kept in the folder: its recordings must not be swept. */
     internal fun hasCorruptStore(fileNames: List<String>): Boolean = fileNames.any { it.startsWith(CORRUPT_PREFIX) }
 
-    @Synchronized
+    /** Initializes store asynchronously on [ioExecutor] so cold start never blocks the main thread. */
     fun init(context: Context) {
-        if (::file.isInitialized) return
-        file = File(context.filesDir, "store.json")
-        val (loaded, kept) = load(file)
-        if (kept != null) Log.w(TAG, "Store unreadable; kept as ${kept.name}, starting fresh")
-        state.value = loaded
+        val target = synchronized(lock) {
+            if (file != null) return
+            File(context.applicationContext.filesDir, "store.json").also { file = it }
+        }
+        ioExecutor.execute {
+            val (loaded, kept) = load(target)
+            if (kept != null) Log.w(TAG, "Store unreadable; kept as ${kept.name}, starting fresh")
+            synchronized(lock) { state.value = loaded }
+            loadedDeferred.complete(Unit)
+        }
     }
 
-    @Synchronized
+    /** Suspends until the initial disk load has completed. */
+    suspend fun awaitLoaded() = loadedDeferred.await()
+
     private fun mutate(block: (StoreData) -> StoreData) {
-        val next = block(state.value)
-        state.value = next
-        // Write to a temp file and rename, so a crash mid-write never leaves a torn store.
-        val tmp = File(file.parentFile, "store.json.tmp")
-        tmp.writeText(json.encodeToString(StoreData.serializer(), next))
-        tmp.renameTo(file)
+        val next = synchronized(lock) {
+            block(state.value).also { state.value = it }
+        }
+        val target = file ?: return
+        ioExecutor.execute {
+            runCatching {
+                // Write to a temp file and rename, so a crash mid-write never leaves a torn store.
+                val tmp = File(target.parentFile, "store.json.tmp")
+                tmp.writeText(json.encodeToString(StoreData.serializer(), next))
+                tmp.renameTo(target)
+            }.onFailure { Log.e(TAG, "Failed to persist store.json", it) }
+        }
     }
 
     private fun id() = UUID.randomUUID().toString()
@@ -85,13 +108,17 @@ object Store {
 
     /** Deletes recordings in [dir] that no entry points at. Skipped while an unreadable store is kept: its entries are unknown. */
     fun sweepRecordings(dir: File) {
-        if (hasCorruptStore(file.parentFile?.list()?.toList().orEmpty())) return
-        val names = dir.list()?.toList() ?: return
-        orphanRecordings(names, state.value.history).forEach { File(dir, it).delete() }
+        val storeFile = file ?: return
+        ioExecutor.execute {
+            if (hasCorruptStore(storeFile.parentFile?.list()?.toList().orEmpty())) return@execute
+            val names = dir.list()?.toList() ?: return@execute
+            orphanRecordings(names, state.value.history).forEach { File(dir, it).delete() }
+        }
     }
 
     private fun deleteAudio(entry: DictationEntry) {
-        entry.audioPath?.let { runCatching { File(it).delete() } }
+        val path = entry.audioPath ?: return
+        ioExecutor.execute { runCatching { File(path).delete() } }
     }
 
     /** An edited transcript; learns spelling corrections from the diff (or suggests them when auto-learn is off). */

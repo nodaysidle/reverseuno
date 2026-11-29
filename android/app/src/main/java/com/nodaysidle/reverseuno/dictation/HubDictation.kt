@@ -34,16 +34,23 @@ data class HubState(val phase: HubPhase = HubPhase.IDLE, val message: String = "
  */
 object HubDictation {
     private const val TAG = "HubDictation"
+    private const val WAVEFORM_BARS = 12
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private val _state = MutableStateFlow(HubState())
     val state: StateFlow<HubState> get() = _state
+    private val _levels = FloatArray(WAVEFORM_BARS)
+    private val _levelsVersion = MutableStateFlow(0)
+    val levelsVersion: StateFlow<Int> get() = _levelsVersion
+    fun currentLevels(): FloatArray = _levels
     private var recorder: DictationAudioRecorder? = null
     private var streaming: StreamingStt? = null
     private var levelJob: Job? = null
+    private var starting = false
     private var startedAt = 0L
 
     /** Start, or stop and finish. */
     fun toggle(context: Context) {
+        if (starting) return
         when (_state.value.phase) {
             HubPhase.LISTENING -> finish(context.applicationContext)
             HubPhase.WORKING -> Unit
@@ -55,33 +62,51 @@ object HubDictation {
         levelJob?.cancel()
         streaming?.cancel()
         streaming = null
-        recorder?.cancel()
+        val rec = recorder
         recorder = null
+        starting = false
+        _levels.fill(0f)
+        _levelsVersion.value += 1
         _state.value = HubState()
+        if (rec != null) scope.launch { rec.cancelAsync() }
     }
 
     private fun start(context: Context) {
-        Pipeline(context).setupProblem()?.let { return show(HubPhase.ERROR, it) }
-        val settings = Store.settings
-        val key = KeyVault.get(context, Secret.DEEPGRAM)
-        val keyterms = preferredSpellings(Store.data.value.dictionary, settings.stt.keytermLimit)
-        val stream = runCatching { DeepgramStreamingClient(key, settings.stt.language, keyterms, settings.stt.model) }
-            .onFailure { Log.w(TAG, "Streaming setup failed: ${it.message}") }
-            .getOrNull()
-        val rec = DictationAudioRecorder(context)
-        runCatching { rec.start(onChunk = { chunk -> stream?.send(chunk) }) }.onFailure {
-            Log.e(TAG, "recorder start failed", it)
-            stream?.cancel()
-            return show(HubPhase.ERROR, "Microphone busy")
-        }
-        streaming = stream
-        recorder = rec
-        startedAt = System.currentTimeMillis()
-        _state.value = HubState(HubPhase.LISTENING, "Listening")
-        levelJob = scope.launch {
-            while (isActive) {
-                _state.value = _state.value.copy(level = normalizedLevel(rec.maxAmplitude()))
-                delay(50)
+        starting = true
+        scope.launch {
+            val problem = withContext(Dispatchers.IO) { Pipeline(context).setupProblem() }
+            if (problem != null) {
+                starting = false
+                return@launch show(HubPhase.ERROR, problem)
+            }
+            val settings = Store.settings
+            val key = withContext(Dispatchers.IO) { KeyVault.get(context, Secret.DEEPGRAM) }
+            val keyterms = preferredSpellings(Store.data.value.dictionary, settings.stt.keytermLimit)
+            val stream = runCatching { DeepgramStreamingClient(key, settings.stt.language, keyterms, settings.stt.model) }
+                .onFailure { Log.w(TAG, "Streaming setup failed: ${it.message}") }
+                .getOrNull()
+            val rec = DictationAudioRecorder(context)
+            val started = runCatching { rec.startAsync(onChunk = { chunk -> stream?.send(chunk) }) }
+            starting = false
+            if (started.isFailure) {
+                Log.e(TAG, "recorder start failed", started.exceptionOrNull())
+                stream?.cancel()
+                return@launch show(HubPhase.ERROR, "Microphone busy")
+            }
+            streaming = stream
+            recorder = rec
+            startedAt = System.currentTimeMillis()
+            _levels.fill(0f)
+            _levelsVersion.value += 1
+            _state.value = HubState(HubPhase.LISTENING, "Listening")
+            levelJob = scope.launch {
+                while (isActive) {
+                    val lvl = normalizedLevel(rec.maxAmplitude())
+                    System.arraycopy(_levels, 1, _levels, 0, WAVEFORM_BARS - 1)
+                    _levels[WAVEFORM_BARS - 1] = lvl
+                    _levelsVersion.value += 1
+                    delay(50)
+                }
             }
         }
     }
@@ -90,17 +115,18 @@ object HubDictation {
         levelJob?.cancel()
         val stream = streaming
         streaming = null
-        val audio = recorder?.stop()
+        val rec = recorder
         recorder = null
         val durationMs = System.currentTimeMillis() - startedAt
-        if (audio == null) {
-            stream?.cancel()
-            return show(HubPhase.ERROR, "No speech detected")
-        }
         _state.value = HubState(HubPhase.WORKING, "Transcribing")
         val pipeline = Pipeline(context)
         val model = Store.settings.stt.model
         scope.launch {
+            val audio = rec?.stopAsync()
+            if (audio == null) {
+                stream?.cancel()
+                return@launch show(HubPhase.ERROR, "No speech detected")
+            }
             val stopStarted = System.currentTimeMillis()
             val streamedDeferred = async(Dispatchers.IO) {
                 stream?.let { active ->

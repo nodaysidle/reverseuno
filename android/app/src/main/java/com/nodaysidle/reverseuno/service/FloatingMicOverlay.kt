@@ -69,7 +69,7 @@ class FloatingMicOverlay(
     private var message by mutableStateOf("")
     private var composeRevealed by mutableStateOf(false)
     private var bubblePressed by mutableStateOf(false)
-    private val levels = mutableStateListOf<Float>().apply { repeat(WAVEFORM_BARS) { add(0f) } }
+    private val levels = FloatArray(WAVEFORM_BARS)
 
     private val params: WindowManager.LayoutParams
     private var isAttached = false
@@ -139,7 +139,7 @@ class FloatingMicOverlay(
                     )
                     DictationBubble(
                         state,
-                        levels,
+                        { levels },
                         message,
                         expanded = expanded,
                         modifier = Modifier.graphicsLayer {
@@ -280,7 +280,7 @@ class FloatingMicOverlay(
         state = newState
         message = text
         sticky = stickyState
-        if (newState != BubbleState.RECORDING) levels.indices.forEach { levels[it] = 0f }
+        if (newState != BubbleState.RECORDING) levels.fill(0f)
         updateContentDescription()
         applyVisibility()
         applyDock(animate = true)
@@ -295,11 +295,11 @@ class FloatingMicOverlay(
         updateContentDescription()
     }
 
-    /** Mic level 0..1 from the recorder; feeds the scrolling waveform. */
+    /** Mic level 0..1 from the recorder; feeds the scrolling waveform without recomposition. */
     fun pushLevel(normalized: Float) {
         if (state != BubbleState.RECORDING) return
-        levels.removeAt(0)
-        levels.add(normalized.coerceIn(0f, 1f))
+        System.arraycopy(levels, 1, levels, 0, WAVEFORM_BARS - 1)
+        levels[WAVEFORM_BARS - 1] = normalized.coerceIn(0f, 1f)
     }
 
     fun haptic() {

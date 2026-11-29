@@ -40,7 +40,9 @@ import com.nodaysidle.reverseuno.security.KeyVault
 import com.nodaysidle.reverseuno.security.Secret
 import com.nodaysidle.reverseuno.service.BubbleRuntime
 import com.nodaysidle.reverseuno.stt.ProviderApi
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 private sealed interface KeyTest {
     data object Idle : KeyTest
@@ -74,10 +76,14 @@ fun SettingsScreen(data: StoreData) {
 
     val exportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
-        val ok = runCatching {
-            context.contentResolver.openOutputStream(uri)!!.use { it.write(Store.exportJson().toByteArray()) }
-        }.isSuccess
-        toast(context, if (ok) "Exported" else "Could not export")
+        scope.launch {
+            val ok = withContext(Dispatchers.IO) {
+                runCatching {
+                    context.contentResolver.openOutputStream(uri)!!.use { it.write(Store.exportJson().toByteArray()) }
+                }.isSuccess
+            }
+            toast(context, if (ok) "Exported" else "Could not export")
+        }
     }
 
     val hub by HubDictation.state.collectAsState()
@@ -272,7 +278,8 @@ private fun StatusChip(ok: Boolean, on: String, off: String) =
 private fun KeyRow(secret: Secret, resume: Int) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    var stored by remember(resume) { mutableStateOf(KeyVault.get(context, secret)) }
+    val keyVersion by KeyVault.version.collectAsState()
+    val stored = remember(resume, keyVersion) { KeyVault.getCached(context, secret) }
     var input by remember { mutableStateOf("") }
     var test by remember { mutableStateOf<KeyTest>(KeyTest.Idle) }
 
@@ -301,7 +308,6 @@ private fun KeyRow(secret: Secret, resume: Int) {
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Btn("Save", {
                 KeyVault.set(context, secret, input)
-                stored = KeyVault.get(context, secret)
                 input = ""
                 test = KeyTest.Idle
                 toast(context, "${secret.label} key saved")
@@ -324,7 +330,6 @@ private fun KeyRow(secret: Secret, resume: Int) {
             }, size = BtnSize.SM, enabled = stored.isNotEmpty() && test != KeyTest.Running)
             Btn("Clear", {
                 KeyVault.set(context, secret, "")
-                stored = ""
                 test = KeyTest.Idle
                 toast(context, "${secret.label} key cleared")
             }, variant = BtnVariant.DANGER, size = BtnSize.SM, enabled = stored.isNotEmpty())

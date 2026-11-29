@@ -38,12 +38,15 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -52,6 +55,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.composables.icons.lucide.ChevronDown
@@ -182,26 +186,38 @@ fun IconBtn(icon: ImageVector, label: String, onClick: () -> Unit, modifier: Mod
     }
 }
 
-/** .toggle: 42x24 switch, filled with --solid when on. */
+/** .toggle: 42x24 switch, filled with --solid when on. Phase-deferred to Draw/Layout + haptic feedback. */
 @Composable
 fun Toggle(checked: Boolean, onChange: (Boolean) -> Unit, label: String) {
-    val bg by animateColorAsState(if (checked) Tokens.solid else Tokens.ink.copy(alpha = 0.18f), label = "toggle")
-    val knob by animateDpAsState(if (checked) 18.dp else 0.dp, label = "knob")
+    val haptics = LocalHapticFeedback.current
+    val bgState = animateColorAsState(if (checked) Tokens.solid else Tokens.ink.copy(alpha = 0.18f), label = "toggle")
+    val knobState = animateDpAsState(if (checked) 18.dp else 0.dp, label = "knob")
     Box(
         Modifier
             .size(42.dp, 24.dp)
             .clip(Pill)
-            .background(bg)
-            .clickable(role = Role.Switch) { onChange(!checked) }
+            .drawBehind { drawRect(bgState.value) }
+            .clickable(role = Role.Switch) {
+                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                onChange(!checked)
+            }
             .semantics { contentDescription = label },
     ) {
-        Box(Modifier.padding(3.dp).offset(x = knob).size(18.dp).shadow(1.dp, CircleShape).background(Tokens.surface, CircleShape))
+        Box(
+            Modifier
+                .padding(3.dp)
+                .offset { IntOffset(knobState.value.roundToPx(), 0) }
+                .size(18.dp)
+                .shadow(1.dp, CircleShape)
+                .background(Tokens.surface, CircleShape)
+        )
     }
 }
 
-/** .segmented: pill group, active item lifted on --surface. */
+/** .segmented: pill group, active item lifted on --surface with tactile feedback. */
 @Composable
 fun <T> Segmented(value: T, options: List<Pair<T, String>>, onChange: (T) -> Unit, modifier: Modifier = Modifier) {
+    val haptics = LocalHapticFeedback.current
     Row(
         modifier.clip(Pill).background(Tokens.ink.copy(alpha = 0.06f)).padding(3.dp),
         horizontalArrangement = Arrangement.spacedBy(2.dp),
@@ -213,7 +229,12 @@ fun <T> Segmented(value: T, options: List<Pair<T, String>>, onChange: (T) -> Uni
                     .height(29.dp)
                     .clip(Pill)
                     .background(if (active) Tokens.surface else Color.Transparent)
-                    .clickable(role = Role.Tab) { onChange(option) }
+                    .clickable(role = Role.Tab) {
+                        if (!active) {
+                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            onChange(option)
+                        }
+                    }
                     .padding(horizontal = 14.dp),
                 contentAlignment = Alignment.Center,
             ) {

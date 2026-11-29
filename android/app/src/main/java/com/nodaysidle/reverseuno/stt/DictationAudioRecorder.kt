@@ -7,6 +7,8 @@ import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.util.Log
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
 import kotlin.math.abs
@@ -83,6 +85,16 @@ class DictationAudioRecorder(private val context: Context) {
     fun cancel() {
         stopInternal(discard = true)
     }
+
+    /** Off-main-thread wrappers to avoid blocking the UI thread on AudioRecord IPC, thread.join, or WAV finalization. */
+    suspend fun startAsync(
+        onChunk: ((ByteArray) -> Unit)? = null,
+        onSilentMic: ((silencedByOtherApp: Boolean) -> Unit)? = null,
+    ): File = withContext(Dispatchers.IO) { start(onChunk, onSilentMic) }
+
+    suspend fun stopAsync(): File? = withContext(Dispatchers.IO) { stop() }
+
+    suspend fun cancelAsync() = withContext(Dispatchers.IO) { cancel() }
 
     /** A started AudioRecord, or an exception; never a half-initialized one. */
     private fun openRecord(): AudioRecord {

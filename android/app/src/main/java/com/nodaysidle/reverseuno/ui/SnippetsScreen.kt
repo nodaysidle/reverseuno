@@ -56,7 +56,11 @@ fun SnippetsScreen(data: StoreData) {
     var editTrigger by remember { mutableStateOf("") }
     var editContent by remember { mutableStateOf("") }
 
-    val snippets = data.snippets.sortedWith(compareByDescending<Snippet> { it.uses }.thenByDescending { it.createdAt })
+    val zone = remember { ZoneId.systemDefault() }
+    val snippets = remember(data.snippets) {
+        data.snippets.sortedWith(compareByDescending<Snippet> { it.uses }.thenByDescending { it.createdAt })
+    }
+    val totalUses = remember(data.snippets) { data.snippets.sumOf { it.uses } }
     val canAdd = trigger.isNotBlank() && content.isNotBlank()
 
     LazyColumn(
@@ -64,20 +68,20 @@ fun SnippetsScreen(data: StoreData) {
         contentPadding = androidx.compose.foundation.layout.PaddingValues(start = Gutter, end = Gutter, bottom = 24.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        item {
+        item(key = "header", contentType = "header") {
             PageHeader(
                 title = "Snippets",
                 sub = "Say a trigger and reverseuno expands it into a whole block: a sign-off, an address, a link you paste every day.",
                 aside = {
                     Row(horizontalArrangement = Arrangement.spacedBy(20.dp)) {
                         Counter(data.snippets.size.toString(), "snippets")
-                        Counter(data.snippets.sumOf { it.uses }.toString(), "uses")
+                        Counter(totalUses.toString(), "uses")
                     }
                 },
             )
         }
 
-        item {
+        item(key = "composer", contentType = "composer") {
             Card(Modifier.fillMaxWidth()) {
                 Text("New snippet", style = Type.sectionTitle.copy(fontSize = 22.sp), color = Tokens.ink)
                 Spacer(Modifier.height(4.dp))
@@ -106,7 +110,7 @@ fun SnippetsScreen(data: StoreData) {
         }
 
         if (snippets.isEmpty()) {
-            item {
+            item(key = "empty", contentType = "empty") {
                 Card(Modifier.fillMaxWidth()) {
                     EmptyState(
                         Lucide.Quote,
@@ -116,7 +120,7 @@ fun SnippetsScreen(data: StoreData) {
                 }
             }
         } else {
-            items(snippets, key = { it.id }) { snippet ->
+            items(snippets, key = { it.id }, contentType = { "snippet_row" }) { snippet ->
                 val isEditing = editing == snippet.id
                 Card(
                     Modifier.fillMaxWidth(),
@@ -148,7 +152,7 @@ fun SnippetsScreen(data: StoreData) {
                     HorizontalDivider(color = Tokens.line)
                     Row(Modifier.fillMaxWidth().padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                         Text(
-                            DateFmt.format(Instant.ofEpochMilli(snippet.createdAt).atZone(ZoneId.systemDefault())).uppercase(),
+                            DateFmt.format(Instant.ofEpochMilli(snippet.createdAt).atZone(zone)).uppercase(),
                             style = Type.eyebrow.copy(fontSize = 9.5.sp), color = Tokens.muted,
                             modifier = Modifier.weight(1f),
                         )
@@ -179,7 +183,7 @@ fun SnippetsScreen(data: StoreData) {
             }
         }
 
-        item {
+        item(key = "footer", contentType = "footer") {
             Text(
                 "Snippets are matched on the exact spoken phrase, ignoring case and trailing punctuation.",
                 style = Type.hint.copy(fontSize = 10.5.sp, lineHeight = 17.sp),

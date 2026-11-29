@@ -24,6 +24,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -31,7 +32,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -60,6 +63,7 @@ import com.nodaysidle.reverseuno.core.StoreData
 @Composable
 fun DictionaryScreen(data: StoreData) {
     val context = LocalContext.current
+    val haptics = LocalHapticFeedback.current
     fun toast(message: String) = Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
 
     var word by remember { mutableStateOf("") }
@@ -73,16 +77,23 @@ fun DictionaryScreen(data: StoreData) {
     var selected by remember { mutableStateOf(emptySet<String>()) }
     var confirmDelete by remember { mutableStateOf(false) }
 
-    val entries = dictionaryView(data.dictionary, tab, query)
-    val starred = data.dictionary.count { it.starred }
-    // Words deleted elsewhere drop out of the selection.
-    val liveIds = data.dictionary.map { it.id }.toSet()
-    if (selected.any { it !in liveIds }) selected = selected intersect liveIds
-    if (selected.isEmpty()) confirmDelete = false
-    BackHandler(selected.isNotEmpty()) { selected = emptySet() }
+    val entries = remember(data.dictionary, tab, query) { dictionaryView(data.dictionary, tab, query) }
+    val starred = remember(data.dictionary) { data.dictionary.count { it.starred } }
+    val tabOptions = remember(data.dictionary) {
+        DictionaryTab.entries.map { it to "${it.label} · ${dictionaryTabCount(data.dictionary, it)}" }
+    }
+    // Derive active selection without mutating state during Composition.
+    val liveIds = remember(data.dictionary) { data.dictionary.mapTo(HashSet()) { it.id } }
+    val activeSelected = remember(selected, liveIds) {
+        if (selected.isEmpty()) emptySet() else selected intersect liveIds
+    }
+    LaunchedEffect(activeSelected.isEmpty()) {
+        if (activeSelected.isEmpty()) confirmDelete = false
+    }
+    BackHandler(activeSelected.isNotEmpty()) { selected = emptySet() }
 
     fun toggle(id: String) {
-        selected = if (id in selected) selected - id else selected + id
+        selected = if (id in activeSelected) activeSelected - id else activeSelected + id
     }
 
     fun add() {
@@ -151,7 +162,7 @@ fun DictionaryScreen(data: StoreData) {
             Spacer(Modifier.height(10.dp))
             Segmented(
                 tab,
-                DictionaryTab.entries.map { it to "${it.label} · ${dictionaryTabCount(data.dictionary, it)}" },
+                tabOptions,
                 { tab = it; selected = emptySet() },
             )
             Text(
@@ -159,14 +170,14 @@ fun DictionaryScreen(data: StoreData) {
                 style = Type.hint, color = Tokens.muted, modifier = Modifier.padding(start = 6.dp, top = 6.dp),
             )
         }
-        if (selected.isNotEmpty()) {
-            item("selection") {
+        if (activeSelected.isNotEmpty()) {
+            item(key = "selection", contentType = "selection") {
                 Row(
                     Modifier.fillMaxWidth().clip(Radius).background(Tokens.accent.copy(alpha = 0.12f), Radius).padding(start = 14.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
-                        if (confirmDelete) "Delete ${selected.size} ${if (selected.size == 1) "word" else "words"}?" else "${selected.size} selected",
+                        if (confirmDelete) "Delete ${activeSelected.size} ${if (activeSelected.size == 1) "word" else "words"}?" else "${activeSelected.size} selected",
                         style = Type.label, color = Tokens.ink, modifier = Modifier.weight(1f),
                     )
                     if (!confirmDelete) {
@@ -176,7 +187,7 @@ fun DictionaryScreen(data: StoreData) {
                         IconBtn(Lucide.X, "Cancel selection", { selected = emptySet() })
                     } else {
                         Btn("Delete", {
-                            val n = Store.deleteDictionary(selected)
+                            val n = Store.deleteDictionary(activeSelected)
                             selected = emptySet()
                             toast("Removed $n ${if (n == 1) "word" else "words"}")
                         }, variant = BtnVariant.DANGER, size = BtnSize.SM)
@@ -187,7 +198,7 @@ fun DictionaryScreen(data: StoreData) {
             }
         }
         if (entries.isEmpty()) {
-            item {
+            item(key = "empty", contentType = "empty") {
                 Card(Modifier.fillMaxWidth()) {
                     EmptyState(
                         Lucide.BookOpen,
@@ -205,9 +216,10 @@ fun DictionaryScreen(data: StoreData) {
                 }
             }
         } else {
-            items(entries, key = { it.id }) { entry ->
+            items(entries, key = { it.id }, contentType = { "dictionary_row" }) { entry ->
                 val isEditing = editing == entry.id
-                val isSelected = entry.id in selected
+                val isSelected = entry.id in activeSelected
+                val inSelectionMode = activeSelected.isNotEmpty()
                 Row(
                     Modifier
                         .fillMaxWidth()
@@ -219,13 +231,18 @@ fun DictionaryScreen(data: StoreData) {
                         .border(1.dp, if (isSelected || entry.starred) Tokens.accent.copy(alpha = 0.4f) else Tokens.line, Radius)
                         .combinedClickable(
                             enabled = !isEditing,
-                            onClick = { if (selected.isNotEmpty()) toggle(entry.id) },
-                            onLongClick = { if (editing == null) toggle(entry.id) },
+                            onClick = { if (inSelectionMode) toggle(entry.id) },
+                            onLongClick = {
+                                if (editing == null) {
+                                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    toggle(entry.id)
+                                }
+                            },
                         )
                         .padding(start = 4.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    if (selected.isNotEmpty()) Box(
+                    if (inSelectionMode) Box(
                         Modifier.size(40.dp),
                         contentAlignment = Alignment.Center,
                     ) {
@@ -276,7 +293,7 @@ fun DictionaryScreen(data: StoreData) {
                         Text("${entry.uses}×", style = Type.mono, color = Tokens.muted)
                         Spacer(Modifier.width(4.dp))
                     }
-                    if (selected.isNotEmpty()) {
+                    if (inSelectionMode) {
                         Spacer(Modifier.width(8.dp))
                     } else if (isEditing) {
                         Column {

@@ -101,6 +101,7 @@ class VoiceAccessibilityService : AccessibilityService(), BubbleController {
         activeService = this
         BubbleRuntime.controller = this
         Store.init(this)
+        KeyVault.warmupAsync(this)
         recorder = DictationAudioRecorder(this)
         pipeline = Pipeline(this)
         guards = RecordingGuards(this) { change ->
@@ -116,16 +117,17 @@ class VoiceAccessibilityService : AccessibilityService(), BubbleController {
         }
         ContextCompat.registerReceiver(this, screenReceiver, screenEvents, ContextCompat.RECEIVER_NOT_EXPORTED)
         BubbleRuntime.setLocked(isKeyguardLocked())
-        // A dictation that was mid-transcription when the process died becomes retryable, and
-        // recordings nothing points at (crash during recording) are removed.
-        Store.recoverInterrupted()
-        Store.pruneExpired()
-        Store.sweepRecordings(DictationAudioRecorder.recordingsDir(this))
-        BubbleRuntime.hostInAccessibility(this)
-        // A new service has nothing running: a leftover "Transcribing" or message would never clear.
-        if (isStaleBubbleState(overlay?.state, retryableEntryId != null)) overlay?.setState(BubbleState.IDLE)
+        // Wait for async store load, then run startup housekeeping off the main thread.
+        scope.launch {
+            Store.awaitLoaded()
+            Store.recoverInterrupted()
+            Store.pruneExpired()
+            Store.sweepRecordings(DictationAudioRecorder.recordingsDir(this@VoiceAccessibilityService))
+            BubbleRuntime.hostInAccessibility(this@VoiceAccessibilityService)
+            if (isStaleBubbleState(overlay?.state, retryableEntryId != null)) overlay?.setState(BubbleState.IDLE)
+            onAccessibilityEvent(null)
+        }
         scope.launch { Store.data.collect { clearRetryableIfResolved(it.history) } }
-        onAccessibilityEvent(null)
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
@@ -239,56 +241,65 @@ class VoiceAccessibilityService : AccessibilityService(), BubbleController {
         }
     }
 
+    private var startingRecording = false
+
     private fun startRecording() {
-        if (isRecording || processingJob?.isActive == true) return
-        pipeline.setupProblem()?.let {
-            showFeedback(BubbleState.SETUP, it, SETUP_HINT_HOLD_MS)
-            return
-        }
+        if (isRecording || startingRecording || processingJob?.isActive == true) return
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             showFeedback(BubbleState.ERROR, "Allow microphone in reverseuno", ERROR_HOLD_MS)
             return
         }
         cacheCurrentFocusedEditable()
-        val settings = Store.settings
-        val keyterms = preferredSpellings(Store.data.value.dictionary, settings.stt.keytermLimit)
-        val stream = createStreamer(settings, keyterms)
-        streaming = stream
-        interimJob = stream?.let { active ->
-            scope.launch {
-                active.interim.collect { text -> overlay?.pushInterim(text) }
+        startingRecording = true
+        scope.launch {
+            val problem = withContext(Dispatchers.IO) { pipeline.setupProblem() }
+            if (problem != null) {
+                startingRecording = false
+                showFeedback(BubbleState.SETUP, problem, SETUP_HINT_HOLD_MS)
+                return@launch
             }
-        }
-        runCatching {
-            recorder.start(
-                onChunk = { chunk -> stream?.send(chunk) },
-                onSilentMic = { silenced -> scope.launch { onSilentMic(silenced) } },
-            )
-        }.onFailure {
-            Log.e(TAG, "Recorder start failed", it)
-            stream?.cancel()
-            interimJob?.cancel()
-            streaming = null
-            showFeedback(BubbleState.ERROR, "Microphone busy", ERROR_HOLD_MS)
-            return
-        }
-        feedbackJob?.cancel()
-        // A new dictation supersedes the retry offer; the failed one stays in History.
-        retryableEntryId = null
-        isRecording = true
-        guards.beginRecording(MAX_UTTERANCE_MS)
-        recordingStartedAt = System.currentTimeMillis()
-        overlay?.setState(BubbleState.RECORDING)
-        overlay?.haptic()
-        amplitudeJob = scope.launch {
-            while (isActive && isRecording) {
-                overlay?.pushLevel(normalizedLevel(recorder.maxAmplitude()))
-                if (System.currentTimeMillis() - recordingStartedAt >= MAX_UTTERANCE_MS) {
-                    Log.i(TAG, "Utterance reached the 5 minute limit")
-                    finishRecording()
-                    break
+            val settings = Store.settings
+            val keyterms = preferredSpellings(Store.data.value.dictionary, settings.stt.keytermLimit)
+            val stream = withContext(Dispatchers.IO) { createStreamer(settings, keyterms) }
+            streaming = stream
+            interimJob = stream?.let { active ->
+                scope.launch {
+                    active.interim.collect { text -> overlay?.pushInterim(text) }
                 }
-                delay(AMPLITUDE_POLL_MS)
+            }
+            val started = runCatching {
+                recorder.startAsync(
+                    onChunk = { chunk -> stream?.send(chunk) },
+                    onSilentMic = { silenced -> scope.launch { onSilentMic(silenced) } },
+                )
+            }
+            startingRecording = false
+            if (started.isFailure) {
+                Log.e(TAG, "Recorder start failed", started.exceptionOrNull())
+                stream?.cancel()
+                interimJob?.cancel()
+                streaming = null
+                showFeedback(BubbleState.ERROR, "Microphone busy", ERROR_HOLD_MS)
+                return@launch
+            }
+            feedbackJob?.cancel()
+            // A new dictation supersedes the retry offer; the failed one stays in History.
+            retryableEntryId = null
+            isRecording = true
+            guards.beginRecording(MAX_UTTERANCE_MS)
+            recordingStartedAt = System.currentTimeMillis()
+            overlay?.setState(BubbleState.RECORDING)
+            overlay?.haptic()
+            amplitudeJob = scope.launch {
+                while (isActive && isRecording) {
+                    overlay?.pushLevel(normalizedLevel(recorder.maxAmplitude()))
+                    if (System.currentTimeMillis() - recordingStartedAt >= MAX_UTTERANCE_MS) {
+                        Log.i(TAG, "Utterance reached the 5 minute limit")
+                        finishRecording()
+                        break
+                    }
+                    delay(AMPLITUDE_POLL_MS)
+                }
             }
         }
     }
@@ -300,10 +311,10 @@ class VoiceAccessibilityService : AccessibilityService(), BubbleController {
         interimJob = null
         streaming?.cancel()
         streaming = null
-        recorder.cancel()
         isRecording = false
         guards.releaseAll()
         overlay?.setState(BubbleState.IDLE)
+        scope.launch { recorder.cancelAsync() }
     }
 
     /** One second of exact zeros: the mic is muted or taken. Nothing useful was captured. */
@@ -323,15 +334,20 @@ class VoiceAccessibilityService : AccessibilityService(), BubbleController {
         streaming?.cancel()
         streaming = null
         isRecording = false
-        val audio = recorder.stop()
-        guards.releaseAll()
-        if (audio == null) {
-            overlay?.setState(BubbleState.IDLE)
-            return
-        }
         val startedAt = recordingStartedAt
-        val entry = pipeline.savePending(audio, Target(lastEditablePackage, appLabel(lastEditablePackage)), startedAt, System.currentTimeMillis() - startedAt)
-        showRetryable(entry.id, reason)
+        val target = Target(lastEditablePackage, appLabel(lastEditablePackage))
+        scope.launch {
+            val audio = recorder.stopAsync()
+            guards.releaseAll()
+            if (audio == null) {
+                overlay?.setState(BubbleState.IDLE)
+                return@launch
+            }
+            val entry = withContext(Dispatchers.IO) {
+                pipeline.savePending(audio, target, startedAt, System.currentTimeMillis() - startedAt)
+            }
+            showRetryable(entry.id, reason)
+        }
     }
 
     private fun finishRecording() {
@@ -343,19 +359,20 @@ class VoiceAccessibilityService : AccessibilityService(), BubbleController {
         streaming = null
         interimJob?.cancel()
         interimJob = null
-        val audio = recorder.stop() ?: run {
-            stream?.cancel()
-            guards.releaseAll()
-            overlay?.setState(BubbleState.IDLE)
-            return
-        }
-        guards.endRecording()
-        overlay?.setState(BubbleState.PROCESSING)
         val startedAt = recordingStartedAt
         val durationMs = System.currentTimeMillis() - startedAt
         val target = Target(lastEditablePackage, appLabel(lastEditablePackage))
         retryableEntryId = null
+        overlay?.setState(BubbleState.PROCESSING)
         processingJob = scope.launch {
+            val audio = recorder.stopAsync()
+            if (audio == null) {
+                stream?.cancel()
+                guards.releaseAll()
+                overlay?.setState(BubbleState.IDLE)
+                return@launch
+            }
+            guards.endRecording()
             val stopStarted = System.currentTimeMillis()
             // Flush Deepgram immediately in parallel with persisting the pending history entry.
             val streamedDeferred = async(Dispatchers.IO) {
