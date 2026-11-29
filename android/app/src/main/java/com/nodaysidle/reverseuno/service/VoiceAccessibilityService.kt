@@ -144,12 +144,18 @@ class VoiceAccessibilityService : AccessibilityService(), BubbleController {
             dismissedPackage = dismissedAfterWindowChange(dismissedPackage, eventPackage, packageName)
         }
         val currentWindows = runCatching { windows }.getOrNull().orEmpty()
+        val hasIme = hasImeWindow(currentWindows)
         BubbleRuntime.setKeyboardTop(keyboardTop(currentWindows))
         val source = event?.source
+        val shouldScanTree = hasIme || event == null || (event.eventType and KEYBOARD_CONTEXT_EVENTS) != 0
         val activeNode = source?.takeIf { node ->
             node.isEditable && shouldCacheEditablePackage(node.packageName?.toString().orEmpty().ifBlank { eventPackage })
         }
             ?: runCatching { findFocus(AccessibilityNodeInfo.FOCUS_INPUT) }.getOrNull()?.takeIf { it.isEditable }
+            ?: if (shouldScanTree) currentFocusedEditable(allowUnfocusedWhenIme = hasIme) else null
+            ?: lastEditableNode?.takeIf {
+                hasIme && isLastEditableFresh() && cachedFieldUsable(lastEditablePackage, activeAppPackage(currentWindows, eventPackage))
+            }
 
         val relevant = activeNode != null || event == null || (event.eventType and KEYBOARD_CONTEXT_EVENTS) != 0
         if (!relevant) return
@@ -159,20 +165,39 @@ class VoiceAccessibilityService : AccessibilityService(), BubbleController {
             if (shouldCacheEditablePackage(nodePackage)) cacheEditableNode(activeNode, nodePackage)
         }
 
+        val fallbackPackage = activeAppPackage(currentWindows, eventPackage)
+        val fieldPackage = activeNode?.packageName?.toString().orEmpty().ifBlank { fallbackPackage ?: eventPackage }
         val decision = BubbleContextPolicy.evaluate(
             FieldContext(
                 inputType = activeNode?.inputType ?: 0,
-                packageName = activeNode?.packageName?.toString().orEmpty().ifBlank { eventPackage },
+                packageName = fieldPackage,
                 viewClassName = activeNode?.className?.toString().orEmpty(),
                 isPassword = activeNode?.isPassword == true,
                 isEditable = activeNode?.isEditable == true,
-                hasImeWindow = hasImeWindow(currentWindows),
+                hasImeWindow = hasIme,
             ),
             ownPackage = this.packageName,
         )
-        val fieldPackage = activeNode?.packageName?.toString().orEmpty().ifBlank { eventPackage }
+        val showFromPolicy = decision.show && fieldPackage != dismissedPackage
+        val showFromImeFallback = shouldShowImeFallback(
+            hasIme = hasIme,
+            hasActiveNode = activeNode != null,
+            activePackage = fallbackPackage,
+            ownPackage = this.packageName,
+            dismissedPackage = dismissedPackage,
+        )
         // Dropped on the dismiss target: stays hidden in that app until you leave it.
-        BubbleRuntime.applyContext(decision.show && fieldPackage != dismissedPackage)
+        BubbleRuntime.applyContext(showFromPolicy || showFromImeFallback)
+    }
+
+    private fun activeAppPackage(currentWindows: List<AccessibilityWindowInfo>, fallback: String): String? {
+        val activeRootPkg = runCatching { rootInActiveWindow?.packageName?.toString() }.getOrNull()
+        if (!activeRootPkg.isNullOrBlank() && shouldCacheEditablePackage(activeRootPkg)) return activeRootPkg
+        val appWinPkg = currentWindows.firstOrNull {
+            it.type == AccessibilityWindowInfo.TYPE_APPLICATION && it.isActive
+        }?.let { runCatching { it.root?.packageName?.toString() }.getOrNull() }
+        if (!appWinPkg.isNullOrBlank() && shouldCacheEditablePackage(appWinPkg)) return appWinPkg
+        return fallback.takeIf { shouldCacheEditablePackage(it) }
     }
 
     /** Top of the visible keyboard in screen pixels (the largest IME window), or null. */
@@ -629,11 +654,12 @@ class VoiceAccessibilityService : AccessibilityService(), BubbleController {
         currentFocusedEditable()?.let { cacheEditableNode(it, it.packageName?.toString().orEmpty()) }
     }
 
-    private fun currentFocusedEditable(): AccessibilityNodeInfo? {
+    private fun currentFocusedEditable(allowUnfocusedWhenIme: Boolean = false): AccessibilityNodeInfo? {
         val root = rootInActiveWindow ?: return null
         if (!shouldCacheEditablePackage(root.packageName?.toString().orEmpty())) return null
         return root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.takeIf { it.isEditable }
-            ?: findEditable(root)
+            ?: findEditable(root, requireFocused = true)
+            ?: if (allowUnfocusedWhenIme) findEditable(root, requireFocused = false) else null
     }
 
     private fun cacheEditableNode(source: AccessibilityNodeInfo, packageName: String) {
@@ -662,15 +688,16 @@ class VoiceAccessibilityService : AccessibilityService(), BubbleController {
 
     private fun findEditable(
         node: AccessibilityNodeInfo?,
+        requireFocused: Boolean = true,
         depth: Int = 0,
         visited: IntArray = intArrayOf(0),
     ): AccessibilityNodeInfo? {
         if (node == null || depth > MAX_TREE_DEPTH || visited[0] >= MAX_TREE_NODES) return null
         visited[0]++
-        if (node.isEditable && node.isFocused) return node
+        if (node.isEditable && (!requireFocused || node.isFocused || node.isAccessibilityFocused)) return node
         for (i in 0 until node.childCount) {
             if (visited[0] >= MAX_TREE_NODES) return null
-            findEditable(node.getChild(i), depth + 1, visited)?.let { return it }
+            findEditable(node.getChild(i), requireFocused, depth + 1, visited)?.let { return it }
         }
         return null
     }
@@ -703,8 +730,8 @@ class VoiceAccessibilityService : AccessibilityService(), BubbleController {
         private const val AMPLITUDE_POLL_MS = 50L
         private const val MAX_UTTERANCE_MS = 300_000L
         private const val STALE_EDITABLE_NODE_MS = 120_000L
-        private const val MAX_TREE_DEPTH = 8
-        private const val MAX_TREE_NODES = 40
+        private const val MAX_TREE_DEPTH = 10
+        private const val MAX_TREE_NODES = 64
         private const val KEYBOARD_CONTEXT_EVENTS = AccessibilityEvent.TYPE_WINDOWS_CHANGED or
             AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED or
             AccessibilityEvent.TYPE_VIEW_FOCUSED
@@ -760,3 +787,21 @@ internal fun normalizedLevel(maxAmplitude: Int): Float {
  */
 internal fun isStaleBubbleState(state: BubbleState?, hasRetryOffer: Boolean): Boolean =
     state != null && state != BubbleState.IDLE && !(state == BubbleState.ERROR && hasRetryOffer)
+
+/**
+ * Fallback for custom editors (MIUI Notes, WebViews, rich-text editors) that open the soft
+ * keyboard without exposing an `isEditable` AccessibilityNodeInfo.
+ */
+internal fun shouldShowImeFallback(
+    hasIme: Boolean,
+    hasActiveNode: Boolean,
+    activePackage: String?,
+    ownPackage: String,
+    dismissedPackage: String?,
+): Boolean {
+    if (!hasIme || hasActiveNode) return false
+    val pkg = activePackage?.takeIf { it.isNotBlank() } ?: return false
+    if (pkg == ownPackage || pkg == dismissedPackage) return false
+    if (pkg == "com.android.systemui" || pkg.contains("inputmethod", ignoreCase = true)) return false
+    return true
+}

@@ -289,8 +289,19 @@ class FloatingMicOverlay(
     private fun reveal() {
         if (revealed) return
         revealed = true
+        val wasGone = visibility != View.VISIBLE
         setWindowHidden(false, applyNow = true)
-        animatePillReveal()
+        if (wasGone) {
+            // Fresh SurfaceFlinger layer on Android 12/MIUI: set final alpha/scale directly so a
+            // pre-surface ViewPropertyAnimator can never leave the pill stuck invisible at alpha 0.
+            pillView.animate().cancel()
+            pillView.alpha = restingAlpha()
+            pillView.scaleX = 1f
+            pillView.scaleY = 1f
+            pillView.invalidate()
+        } else {
+            animatePillReveal()
+        }
     }
 
     private fun animatePillReveal() {
@@ -320,15 +331,20 @@ class FloatingMicOverlay(
     }
 
     private fun setWindowHidden(hidden: Boolean, applyNow: Boolean) {
-        if (windowHidden == hidden && visibility == (if (hidden) View.GONE else View.VISIBLE)) return
-        windowHidden = hidden
-        visibility = if (hidden) View.GONE else View.VISIBLE
-        params.alpha = if (hidden) 0f else 1f
-        params.flags = if (hidden) {
+        val targetVis = if (hidden) View.GONE else View.VISIBLE
+        val targetAlpha = if (hidden) 0f else 1f
+        val targetFlags = if (hidden) {
             params.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
         } else {
             params.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
         }
+        if (applyNow && windowHidden == hidden && visibility == targetVis && params.alpha == targetAlpha && params.flags == targetFlags) {
+            return
+        }
+        windowHidden = hidden
+        visibility = targetVis
+        params.alpha = targetAlpha
+        params.flags = targetFlags
         if (applyNow && isAttached) updateLayout()
     }
 
