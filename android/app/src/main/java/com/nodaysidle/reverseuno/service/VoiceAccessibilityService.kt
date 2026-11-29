@@ -52,6 +52,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.concurrent.ConcurrentHashMap
 
 class VoiceAccessibilityService : AccessibilityService(), BubbleController {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
@@ -61,10 +62,10 @@ class VoiceAccessibilityService : AccessibilityService(), BubbleController {
     private var recordingStartedAt = 0L
     private var isRecording = false
     private var amplitudeJob: Job? = null
-    private var interimJob: Job? = null
     private var streaming: StreamingStt? = null
     private var streamProvider = "deepgram"
     private var streamModel = ""
+    private val appLabelCache = ConcurrentHashMap<String, String>()
     private var processingJob: Job? = null
     /** The history entry [processingJob] is transcribing, so a teardown can hand it to the retry pill. */
     private var processingEntryId: String? = null
@@ -135,17 +136,20 @@ class VoiceAccessibilityService : AccessibilityService(), BubbleController {
             BubbleRuntime.applyContext(false)
             return
         }
+        // Freeze accessibility polling while dictating so overlay/foreground events never stall audio/UI.
+        if (isRecording) return
         val eventPackage = event?.packageName?.toString().orEmpty()
+        if (event != null && eventPackage == this.packageName) return
         if (event?.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
             dismissedPackage = dismissedAfterWindowChange(dismissedPackage, eventPackage, packageName)
         }
-        BubbleRuntime.setKeyboardTop(keyboardTop())
+        val currentWindows = runCatching { windows }.getOrNull().orEmpty()
+        BubbleRuntime.setKeyboardTop(keyboardTop(currentWindows))
         val source = event?.source
         val activeNode = source?.takeIf { node ->
             node.isEditable && shouldCacheEditablePackage(node.packageName?.toString().orEmpty().ifBlank { eventPackage })
         }
             ?: runCatching { findFocus(AccessibilityNodeInfo.FOCUS_INPUT) }.getOrNull()?.takeIf { it.isEditable }
-            ?: currentFocusedEditable()
 
         val relevant = activeNode != null || event == null || (event.eventType and KEYBOARD_CONTEXT_EVENTS) != 0
         if (!relevant) return
@@ -162,7 +166,7 @@ class VoiceAccessibilityService : AccessibilityService(), BubbleController {
                 viewClassName = activeNode?.className?.toString().orEmpty(),
                 isPassword = activeNode?.isPassword == true,
                 isEditable = activeNode?.isEditable == true,
-                hasImeWindow = hasImeWindow(),
+                hasImeWindow = hasImeWindow(currentWindows),
             ),
             ownPackage = this.packageName,
         )
@@ -172,10 +176,10 @@ class VoiceAccessibilityService : AccessibilityService(), BubbleController {
     }
 
     /** Top of the visible keyboard in screen pixels (the largest IME window), or null. */
-    private fun keyboardTop(): Int? {
+    private fun keyboardTop(currentWindows: List<AccessibilityWindowInfo>): Int? {
         val bounds = Rect()
         var best: Rect? = null
-        runCatching { windows }.getOrNull()?.forEach { window ->
+        currentWindows.forEach { window ->
             if (window.type != AccessibilityWindowInfo.TYPE_INPUT_METHOD) return@forEach
             window.getBoundsInScreen(bounds)
             if (bounds.height() > 0 && (best == null || bounds.height() > best!!.height())) best = Rect(bounds)
@@ -203,8 +207,8 @@ class VoiceAccessibilityService : AccessibilityService(), BubbleController {
         BubbleRuntime.applyContext(false)
     }
 
-    private fun hasImeWindow(): Boolean =
-        windows.any { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD }
+    private fun hasImeWindow(currentWindows: List<AccessibilityWindowInfo>): Boolean =
+        currentWindows.any { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD }
 
     override fun onInterrupt() {
         saveForLater("Interrupted")
@@ -262,11 +266,6 @@ class VoiceAccessibilityService : AccessibilityService(), BubbleController {
             val keyterms = preferredSpellings(Store.data.value.dictionary, settings.stt.keytermLimit)
             val stream = withContext(Dispatchers.IO) { createStreamer(settings, keyterms) }
             streaming = stream
-            interimJob = stream?.let { active ->
-                scope.launch {
-                    active.interim.collect { text -> overlay?.pushInterim(text) }
-                }
-            }
             val started = runCatching {
                 recorder.startAsync(
                     onChunk = { chunk -> stream?.send(chunk) },
@@ -277,7 +276,6 @@ class VoiceAccessibilityService : AccessibilityService(), BubbleController {
             if (started.isFailure) {
                 Log.e(TAG, "Recorder start failed", started.exceptionOrNull())
                 stream?.cancel()
-                interimJob?.cancel()
                 streaming = null
                 showFeedback(BubbleState.ERROR, "Microphone busy", ERROR_HOLD_MS)
                 return@launch
@@ -307,8 +305,6 @@ class VoiceAccessibilityService : AccessibilityService(), BubbleController {
     private fun cancelRecording() {
         if (!isRecording) return
         amplitudeJob?.cancel()
-        interimJob?.cancel()
-        interimJob = null
         streaming?.cancel()
         streaming = null
         isRecording = false
@@ -329,8 +325,6 @@ class VoiceAccessibilityService : AccessibilityService(), BubbleController {
         if (!isRecording) return
         Log.i(TAG, "Recording stopped ($reason); saving it for a retry")
         amplitudeJob?.cancel()
-        interimJob?.cancel()
-        interimJob = null
         streaming?.cancel()
         streaming = null
         isRecording = false
@@ -357,8 +351,6 @@ class VoiceAccessibilityService : AccessibilityService(), BubbleController {
         overlay?.haptic()
         val stream = streaming
         streaming = null
-        interimJob?.cancel()
-        interimJob = null
         val startedAt = recordingStartedAt
         val durationMs = System.currentTimeMillis() - startedAt
         val target = Target(lastEditablePackage, appLabel(lastEditablePackage))
@@ -670,11 +662,17 @@ class VoiceAccessibilityService : AccessibilityService(), BubbleController {
         lastEditableCapturedAtMillis > 0 &&
             SystemClock.uptimeMillis() - lastEditableCapturedAtMillis <= STALE_EDITABLE_NODE_MS
 
-    private fun findEditable(node: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
-        if (node == null) return null
+    private fun findEditable(
+        node: AccessibilityNodeInfo?,
+        depth: Int = 0,
+        visited: IntArray = intArrayOf(0),
+    ): AccessibilityNodeInfo? {
+        if (node == null || depth > MAX_TREE_DEPTH || visited[0] >= MAX_TREE_NODES) return null
+        visited[0]++
         if (node.isEditable && node.isFocused) return node
         for (i in 0 until node.childCount) {
-            findEditable(node.getChild(i))?.let { return it }
+            if (visited[0] >= MAX_TREE_NODES) return null
+            findEditable(node.getChild(i), depth + 1, visited)?.let { return it }
         }
         return null
     }
@@ -687,9 +685,14 @@ class VoiceAccessibilityService : AccessibilityService(), BubbleController {
         return null
     }
 
-    private fun appLabel(packageName: String): String = runCatching {
-        packageManager.getApplicationLabel(packageManager.getApplicationInfo(packageName, 0)).toString()
-    }.getOrDefault("")
+    private fun appLabel(packageName: String): String {
+        if (packageName.isBlank()) return ""
+        return appLabelCache.computeIfAbsent(packageName) { pkg ->
+            runCatching {
+                packageManager.getApplicationLabel(packageManager.getApplicationInfo(pkg, 0)).toString()
+            }.getOrDefault("")
+        }
+    }
 
     companion object {
         private const val TAG = "ReverseunoService"
@@ -702,6 +705,8 @@ class VoiceAccessibilityService : AccessibilityService(), BubbleController {
         private const val AMPLITUDE_POLL_MS = 50L
         private const val MAX_UTTERANCE_MS = 300_000L
         private const val STALE_EDITABLE_NODE_MS = 120_000L
+        private const val MAX_TREE_DEPTH = 8
+        private const val MAX_TREE_NODES = 40
         private const val KEYBOARD_CONTEXT_EVENTS = AccessibilityEvent.TYPE_WINDOWS_CHANGED or
             AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED or
             AccessibilityEvent.TYPE_VIEW_FOCUSED

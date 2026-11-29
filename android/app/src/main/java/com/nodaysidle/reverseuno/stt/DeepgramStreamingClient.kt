@@ -58,7 +58,7 @@ internal fun deepgramRequestUrl(model: String, language: String, keyterms: List<
         .addQueryParameter("encoding", "linear16")
         .addQueryParameter("sample_rate", WAV_SAMPLE_RATE.toString())
         .addQueryParameter("channels", WAV_CHANNELS.toString())
-        .addQueryParameter("interim_results", "true")
+        .addQueryParameter("interim_results", "false")
         .addQueryParameter("smart_format", "true")
         .addQueryParameter("no_delay", "true")
         .addQueryParameter("punctuate", "true")
@@ -145,23 +145,23 @@ class DeepgramStreamingClient(
         runCatching { ws.send(CLOSE_STREAM) }
         // No final flush or close from the server in time: the last results may be missing.
         val timedOut = withTimeoutOrNull(FINISH_TIMEOUT_MS) { closed.await() } == null
+        val finalText = synchronized(lock) { finals.toString().trim() }
         if (timedOut) {
             droppedAudio = true
-            logW("finish timed out after ${FINISH_TIMEOUT_MS}ms (finalsLen=${finals.length}, failure=$failure)")
+            logW("finish timed out after ${FINISH_TIMEOUT_MS}ms (finalsLen=${finalText.length}, failure=$failure)")
             runCatching { ws.cancel() }
         } else {
             logI("finish completed in ${System.currentTimeMillis() - finishStarted}ms (dropped=$droppedAudio, failure=$failure)")
             runCatching { ws.close(1000, "done") }
         }
         failure?.let { reason ->
-            if (finals.isBlank()) {
+            if (finalText.isBlank()) {
                 runCatching { ws.cancel() }
                 error("Deepgram: $reason")
             }
         }
-        val text = finals.toString().trim()
-        if (text.isBlank()) return null
-        return SttResult(text, detectedLanguage ?: language)
+        if (finalText.isBlank()) return null
+        return SttResult(finalText, detectedLanguage ?: language)
     }
 
     override fun cancel() {
@@ -186,8 +186,10 @@ class DeepgramStreamingClient(
                         val segment = event.text.trim()
                         if (segment.isNotEmpty() && segment != lastFinal) {
                             lastFinal = segment
-                            if (finals.isNotEmpty()) finals.append(' ')
-                            finals.append(segment)
+                            synchronized(lock) {
+                                if (finals.isNotEmpty()) finals.append(' ')
+                                finals.append(segment)
+                            }
                         }
                         _interim.value = ""
                     } else {

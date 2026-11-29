@@ -42,7 +42,7 @@ class StreamingParseTest {
         assertTrue(url.contains("encoding=linear16"))
         assertTrue(url.contains("sample_rate=16000"))
         assertTrue(url.contains("channels=1"))
-        assertTrue(url.contains("interim_results=true"))
+        assertTrue(url.contains("interim_results=false"))
         assertTrue(url.contains("no_delay=true"))
         assertTrue(url.contains("endpointing=100"))
         assertFalse(url.contains("utterance_end_ms"))
