@@ -7,6 +7,7 @@
 - Every visible string is `qsTr`/`tr` with a key in `src/i18n/en.json` (a test enforces it).
 - No file dialogs; if one is ever needed use `org.freedesktop.portal.FileChooser`, never `QFileDialog`.
 - No stubs or incomplete handlers in the dictation pipeline.
+- Verify: `./bin/build` then `./bin/test`; both must exit 0.
 
 ## Agent skills
 
