@@ -7,10 +7,18 @@ import kotlinx.serialization.Serializable
 
 @Serializable
 data class SttSettings(
+    /** Active STT provider: "deepgram" (Nova-3) or "mistral" (Voxtral 3). */
+    val provider: String = "deepgram",
     /** Deepgram model. Nova-3 streams live over WebSocket and handles direct REST retries. */
     val model: String = "nova-3",
-    /** Locked to English for maximum Nova-3 monolingual accuracy and speed. */
+    /** Mistral Voxtral 3 realtime WebSocket model. */
+    val mistralRealtimeModel: String = "voxtral-mini-transcribe-realtime-3",
+    /** Mistral Voxtral 3 batch/REST model for retries and fallback. */
+    val mistralBatchModel: String = "voxtral-small-transcribe-3-0",
+    /** Language mode: "multi", "en", "sl", or "auto". */
     val language: String = "en",
+    /** Repeatable language_hint values sent when language == "multi" on Deepgram Nova-3. */
+    val languageHints: List<String> = listOf("en", "sl"),
     val keytermLimit: Int = 15,
     /** Fallback/retry uploads go as Ogg/Opus (~8x smaller than WAV); a rejected or failed encode sends the WAV. */
     val compressUploads: Boolean = true,

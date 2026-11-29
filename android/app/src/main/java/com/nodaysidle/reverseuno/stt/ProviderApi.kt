@@ -17,12 +17,12 @@ object ProviderApi {
 
     /** true = key accepted, false = key rejected; throws on network or server errors. */
     suspend fun checkKey(secret: Secret, key: String): Boolean = when (secret) {
-        Secret.DEEPGRAM -> tokenCheck("https://api.eu.deepgram.com/v1/auth/token", key)
+        Secret.DEEPGRAM -> authCheck("https://api.eu.deepgram.com/v1/auth/token", "Token $key")
+        Secret.MISTRAL -> authCheck("https://api.mistral.ai/v1/models", "Bearer $key")
     }
 
-    /** Deepgram uses `Authorization: Token`, not Bearer. */
-    private suspend fun tokenCheck(url: String, key: String): Boolean = withContext(Dispatchers.IO) {
-        val request = Request.Builder().url(url).header("Authorization", "Token $key").get().build()
+    private suspend fun authCheck(url: String, authHeader: String): Boolean = withContext(Dispatchers.IO) {
+        val request = Request.Builder().url(url).header("Authorization", authHeader).get().build()
         http.newCall(request).execute().use { response ->
             when {
                 response.isSuccessful -> true

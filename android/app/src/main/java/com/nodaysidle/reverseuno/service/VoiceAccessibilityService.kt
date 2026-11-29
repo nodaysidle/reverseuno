@@ -475,14 +475,12 @@ class VoiceAccessibilityService : AccessibilityService(), BubbleController {
         showFeedback(feedback.state, "Copied, paste it", feedback.holdMillis)
     }
 
-    /** Live Deepgram Nova-3 stream; null only if the key is missing or setup throws (REST fallback then runs). */
+    /** Opens a live WebSocket stream for the active STT provider; null if key missing or setup throws (REST fallback runs). */
     private fun createStreamer(settings: Settings, keyterms: List<String>): StreamingStt? {
-        val key = KeyVault.get(this, Secret.DEEPGRAM).takeIf { it.isNotBlank() } ?: return null
-        return runCatching {
-            streamProvider = "deepgram"
-            streamModel = settings.stt.model
-            DeepgramStreamingClient(key, settings.stt.language, keyterms, settings.stt.model)
-        }.onFailure { Log.w(TAG, "Streaming setup failed: ${it.message}") }.getOrNull()
+        val active = pipeline.createStreamer(settings, keyterms) ?: return null
+        streamProvider = active.provider
+        streamModel = active.model
+        return active.client
     }
 
     private fun showFeedback(state: BubbleState, message: String, holdMillis: Long) {

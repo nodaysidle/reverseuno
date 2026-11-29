@@ -13,6 +13,7 @@ import java.util.concurrent.Executors
 
 enum class Secret(val prefKey: String, val label: String) {
     DEEPGRAM("deepgram_api_key", "Deepgram"),
+    MISTRAL("mistral_api_key", "Mistral"),
 }
 
 /**
