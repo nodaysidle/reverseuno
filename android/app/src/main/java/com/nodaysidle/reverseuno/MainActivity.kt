@@ -7,6 +7,7 @@ import androidx.activity.enableEdgeToEdge
 import androidx.compose.runtime.getValue
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.nodaysidle.reverseuno.core.Store
+import com.nodaysidle.reverseuno.security.KeyVault
 import com.nodaysidle.reverseuno.service.BubbleRuntime
 import com.nodaysidle.reverseuno.ui.HubApp
 import com.nodaysidle.reverseuno.ui.ReverseunoTheme
@@ -16,6 +17,7 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         Store.init(this)
+        KeyVault.warmupAsync(this)
         BubbleRuntime.start(this)
         setContent {
             val data by Store.data.collectAsStateWithLifecycle()

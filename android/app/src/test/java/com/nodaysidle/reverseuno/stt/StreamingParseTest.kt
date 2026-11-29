@@ -17,10 +17,11 @@ class StreamingParseTest {
         assertFalse(interim.isFinal)
 
         val final = parseDeepgramMessage(
-            """{"type":"Results","is_final":true,"channel":{"detected_language":"en","alternatives":[{"transcript":"hello world"}]}}""",
+            """{"type":"Results","is_final":true,"from_finalize":true,"channel":{"detected_language":"en","alternatives":[{"transcript":"hello world"}]}}""",
         )
         final as DeepgramEvent.Transcript
         assertTrue(final.isFinal)
+        assertTrue(final.fromFinalize)
         assertEquals("en", final.language)
     }
 
@@ -36,12 +37,15 @@ class StreamingParseTest {
     @Test
     fun deepgramUrlCarriesStreamingContract() {
         val url = deepgramRequestUrl("nova-3", "en", listOf("reverseuno", "Kurek", "reverseuno")).toString()
-        assertTrue(url.startsWith("wss://api.deepgram.com/v1/listen?"))
+        assertTrue(url.startsWith("wss://api.eu.deepgram.com/v1/listen?"))
         assertTrue(url.contains("model=nova-3"))
         assertTrue(url.contains("encoding=linear16"))
         assertTrue(url.contains("sample_rate=16000"))
         assertTrue(url.contains("channels=1"))
         assertTrue(url.contains("interim_results=true"))
+        assertTrue(url.contains("no_delay=true"))
+        assertTrue(url.contains("endpointing=100"))
+        assertFalse(url.contains("utterance_end_ms"))
         assertTrue(url.contains("language=en"))
         assertFalse(url.contains("detect_language"))
         assertTrue(url.contains("keyterm=reverseuno"))
@@ -49,32 +53,23 @@ class StreamingParseTest {
         assertEquals(1, Regex("keyterm=reverseuno").findAll(url).count())
 
         val auto = deepgramRequestUrl("nova-3", "auto", emptyList()).toString()
-        assertTrue(auto.contains("detect_language=true"))
+        assertTrue(auto.contains("language=en"))
+        assertFalse(auto.contains("detect_language"))
     }
 
     @Test
-    fun xaiParsesLifecycleEvents() {
-        assertEquals(XaiEvent.Ready, parseXaiMessage("""{"type":"transcript.created"}"""))
-        val partial = parseXaiMessage("""{"type":"transcript.partial","text":"hel","is_final":false}""")
-        assertEquals(XaiEvent.Partial("hel", false), partial)
-        val done = parseXaiMessage("""{"type":"transcript.done","text":"hello","language":"en"}""")
-        assertEquals(XaiEvent.Done("hello", "en"), done)
-        assertEquals(XaiEvent.Error("boom"), parseXaiMessage("""{"type":"error","message":"boom"}"""))
-        assertEquals(XaiEvent.Ignored, parseXaiMessage("""{"type":"unknown"}"""))
-    }
-
-    @Test
-    fun xaiUrlCarriesStreamingContract() {
-        val url = xaiRequestUrl("grok-voice-transcribe-2.0", "en", listOf("reverseuno")).toString()
-        assertTrue(url.startsWith("wss://api.x.ai/v1/stt?"))
-        assertTrue(url.contains("encoding=pcm"))
-        assertTrue(url.contains("sample_rate=16000"))
-        assertTrue(url.contains("format=true"))
-        assertTrue(url.contains("interim_results=true"))
+    fun deepgramRestUrlAndResponseParsing() {
+        val url = deepgramRestUrl("nova-3", "en", listOf("reverseuno", "reverseuno"))
+        assertTrue(url.startsWith("https://api.eu.deepgram.com/v1/listen?"))
+        assertTrue(url.contains("model=nova-3"))
         assertTrue(url.contains("language=en"))
-        assertTrue(url.contains("keyterm=reverseuno"))
+        assertTrue(url.contains("smart_format=true"))
+        assertEquals(1, Regex("keyterm=reverseuno").findAll(url).count())
 
-        val auto = xaiRequestUrl("grok-voice-transcribe-2.0", "auto", emptyList()).toString()
-        assertFalse(auto.contains("language="))
+        val parsed = parseDeepgramRestResponse(
+            """{"results":{"channels":[{"detected_language":"en","alternatives":[{"transcript":" hello world "}]}]}}""",
+            "en",
+        )
+        assertEquals(SttResult("hello world", "en"), parsed)
     }
 }

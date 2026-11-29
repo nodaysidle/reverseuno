@@ -4,6 +4,7 @@ import android.Manifest
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -61,9 +62,11 @@ import com.composables.icons.lucide.Circle
 import com.composables.icons.lucide.Clock3
 import com.composables.icons.lucide.Copy
 import com.composables.icons.lucide.Gauge
+import com.composables.icons.lucide.LoaderCircle
 import com.composables.icons.lucide.Lucide
 import com.composables.icons.lucide.Mic
 import com.composables.icons.lucide.Pencil
+import com.composables.icons.lucide.RotateCcw
 import com.composables.icons.lucide.Search
 import com.composables.icons.lucide.Star
 import com.composables.icons.lucide.Trash2
@@ -71,17 +74,21 @@ import com.composables.icons.lucide.Type
 import com.composables.icons.lucide.Wand
 import com.composables.icons.lucide.X
 import com.nodaysidle.reverseuno.core.DictationEntry
+import com.nodaysidle.reverseuno.core.EntryStatus
+import com.nodaysidle.reverseuno.core.HistoryFilter
 import com.nodaysidle.reverseuno.core.Stats
 import com.nodaysidle.reverseuno.core.Store
 import com.nodaysidle.reverseuno.core.StoreData
 import com.nodaysidle.reverseuno.core.Suggestion
 import com.nodaysidle.reverseuno.core.currentStreak
 import com.nodaysidle.reverseuno.core.dayOf
+import com.nodaysidle.reverseuno.core.filterHistory
 import com.nodaysidle.reverseuno.core.lastNDays
 import com.nodaysidle.reverseuno.core.statsFromHistory
 import com.nodaysidle.reverseuno.core.timeSavedMinutes
 import com.nodaysidle.reverseuno.core.truncate
 import com.nodaysidle.reverseuno.core.wordsPerMinute
+import com.nodaysidle.reverseuno.dictation.HistoryRetry
 import com.nodaysidle.reverseuno.dictation.HubDictation
 import com.nodaysidle.reverseuno.dictation.HubPhase
 import com.nodaysidle.reverseuno.security.KeyVault
@@ -94,18 +101,19 @@ import java.time.format.DateTimeFormatter
 import java.time.format.FormatStyle
 import java.util.Locale
 
-private fun number(value: Int): String = NumberFormat.getInstance().format(value)
-private fun timeOf(millis: Long): String =
-    DateTimeFormatter.ofLocalizedTime(FormatStyle.SHORT).format(Instant.ofEpochMilli(millis).atZone(ZoneId.systemDefault()))
-private fun dateOf(millis: Long): String = DateTimeFormatter.ofPattern("EEE, MMM d").format(dayOf(millis))
+private val TimeFmt: DateTimeFormatter = DateTimeFormatter.ofLocalizedTime(FormatStyle.SHORT)
+private val DateFmt: DateTimeFormatter = DateTimeFormatter.ofPattern("EEE, MMM d")
+private val DayFmt: DateTimeFormatter = DateTimeFormatter.ofPattern("EEEE, MMMM d")
 
-private fun dayLabel(day: LocalDate): String {
-    val today = LocalDate.now()
-    return when (day) {
-        today -> "Today"
-        today.minusDays(1) -> "Yesterday"
-        else -> DateTimeFormatter.ofPattern("EEEE, MMMM d").format(day)
-    }
+private fun number(value: Int): String = NumberFormat.getInstance().format(value)
+private fun timeOf(millis: Long, zone: ZoneId = ZoneId.systemDefault()): String =
+    TimeFmt.format(Instant.ofEpochMilli(millis).atZone(zone))
+private fun dateOf(millis: Long): String = DateFmt.format(dayOf(millis))
+
+private fun dayLabel(day: LocalDate, today: LocalDate = LocalDate.now()): String = when (day) {
+    today -> "Today"
+    today.minusDays(1) -> "Yesterday"
+    else -> DayFmt.format(day)
 }
 
 private fun duration(ms: Long): String {
@@ -116,8 +124,9 @@ private fun duration(ms: Long): String {
     return if (rest == 0L) "${seconds / 60}m" else "${seconds / 60}m ${rest}s"
 }
 
-/** The user-facing label of the app the text went into; dictations made inside the hub have none. */
-private fun appLabel(entry: DictationEntry) = truncate(entry.appTitle.ifEmpty { entry.appClass }.ifEmpty { "reverseuno" }, 22)
+/** The user-facing name of the app the text went into, resolved now for entries saved without one; hub dictations have none. */
+private fun appLabel(context: android.content.Context, entry: DictationEntry) =
+    truncate(entry.appTitle.ifEmpty { AppNames.of(context, entry.appClass) }.ifEmpty { "reverseuno" }, 22)
 
 private fun toast(context: android.content.Context, message: String) = Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
 
@@ -128,7 +137,7 @@ private fun weeklySeries(history: List<DictationEntry>, days: List<LocalDate>): 
     val words = HashMap<LocalDate, Int>()
     val speaking = HashMap<LocalDate, Long>()
     for (entry in history) {
-        if (entry.error != null) continue
+        if (entry.error != null || entry.status != EntryStatus.DONE) continue
         val day = dayOf(entry.createdAt)
         words.merge(day, entry.wordCount, Int::plus)
         speaking.merge(day, entry.durationMs, Long::plus)
@@ -146,29 +155,38 @@ private fun weeklySeries(history: List<DictationEntry>, days: List<LocalDate>): 
 @Composable
 fun HomeScreen(data: StoreData, navigate: (Page) -> Unit) {
     val context = LocalContext.current
+    val clipboard = LocalClipboardManager.current
+    val zone = remember { ZoneId.systemDefault() }
+    val today = remember { LocalDate.now() }
     var query by remember { mutableStateOf("") }
+    var filter by remember { mutableStateOf(HistoryFilter.ALL) }
     var openId by remember { mutableStateOf<String?>(null) }
     var tick by remember { mutableIntStateOf(0) }
     LifecycleResumeEffect(Unit) {
         tick++
         onPauseOrDispose {}
     }
+    val keyVersion by KeyVault.version.collectAsState()
     val micOn = remember(tick) { SystemSetup.hasMic(context) }
     val a11yOn = remember(tick) { SystemSetup.isAccessibilityOn(context) }
-    val overlayOn = remember(tick) { SystemSetup.hasOverlay(context) }
-    val keyOn = remember(tick) {
-        KeyVault.get(context, Secret.OPENROUTER).isNotBlank() ||
-            KeyVault.get(context, Secret.DEEPGRAM).isNotBlank() ||
-            KeyVault.get(context, Secret.XAI).isNotBlank()
+    val keyOn = remember(tick, keyVersion) {
+        KeyVault.getCached(context, Secret.DEEPGRAM).isNotBlank()
     }
     val micLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { tick++ }
     val askMic = { micLauncher.launch(Manifest.permission.RECORD_AUDIO) }
 
     val dictation by HubDictation.state.collectAsState()
+    val retrying by HistoryRetry.running.collectAsState()
     val needle = query.trim().lowercase()
-    val filtered = remember(data.history, needle) {
-        if (needle.isEmpty()) data.history
-        else data.history.filter { "${it.text} ${it.rawText} ${it.appClass} ${it.appTitle}".lowercase().contains(needle) }
+    val notTranscribed = remember(data.history) { filterHistory(data.history, HistoryFilter.NOT_TRANSCRIBED).size }
+    // The filter disappears with the last failed dictation; fall back to everything.
+    val activeFilter = if (notTranscribed == 0) HistoryFilter.ALL else filter
+    val filtered = remember(data.history, needle, activeFilter) {
+        val shown = filterHistory(data.history, activeFilter)
+        if (needle.isEmpty()) shown
+        else shown.filter {
+            "${it.text} ${it.appClass} ${it.appTitle} ${AppNames.of(context, it.appClass)}".lowercase().contains(needle)
+        }
     }
     val groups = remember(filtered) { filtered.groupBy { dayOf(it.createdAt) }.entries.toList() }
 
@@ -179,34 +197,43 @@ fun HomeScreen(data: StoreData, navigate: (Page) -> Unit) {
             contentPadding = PaddingValues(start = Gutter, end = Gutter, top = 16.dp, bottom = 104.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            if (!micOn || !a11yOn || !overlayOn || !keyOn) {
-                item("setup") {
+            // The bubble is an accessibility overlay now, so "display over other apps" is optional.
+            if (!micOn || !a11yOn || !keyOn) {
+                item(key = "setup", contentType = "setup") {
                     SetupCard(
-                        micOn, a11yOn, overlayOn, keyOn,
+                        micOn, a11yOn, keyOn,
                         askMic,
                         { SystemSetup.openAccessibility(context) },
-                        { SystemSetup.openOverlay(context) },
                         { navigate(Page.SETTINGS) },
                     )
                 }
             }
-            item("status") {
+            item(key = "status", contentType = "status") {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    BubbleStatus(live = a11yOn && overlayOn && data.settings.bubble.enabled, a11yOn = a11yOn, overlayOn = overlayOn)
+                    BubbleStatus(live = a11yOn && data.settings.bubble.enabled, a11yOn = a11yOn)
                     if (dictation.phase != HubPhase.IDLE && dictation.message.isNotBlank()) {
                         Text(dictation.message, style = Type.small, color = if (dictation.phase == HubPhase.ERROR) Tokens.red else Tokens.inkSoft)
                     }
                 }
             }
-            item("search") {
+            item(key = "search", contentType = "search") {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Input(query, { query = it }, "Search", Modifier.weight(1f), shape = Pill, leading = Lucide.Search)
                     if (query.isNotEmpty()) IconBtn(Lucide.X, "Clear search", { query = "" })
                 }
             }
-            items(data.suggestions.take(3), key = { "s" + it.id }) { SuggestionCard(it) }
+            if (notTranscribed > 0) {
+                item(key = "filter", contentType = "filter") {
+                    Segmented(
+                        activeFilter,
+                        listOf(HistoryFilter.ALL to "All", HistoryFilter.NOT_TRANSCRIBED to "Not transcribed · $notTranscribed"),
+                        { filter = it },
+                    )
+                }
+            }
+            items(data.suggestions.take(3), key = { "s" + it.id }, contentType = { "suggestion" }) { SuggestionCard(it, context) }
             if (groups.isEmpty()) {
-                item("empty") {
+                item(key = "empty", contentType = "empty") {
                     EmptyState(
                         Lucide.Mic,
                         if (needle.isNotEmpty()) "Nothing matches that search" else "No dictations yet",
@@ -218,18 +245,25 @@ fun HomeScreen(data: StoreData, navigate: (Page) -> Unit) {
                 }
             }
             for ((day, entries) in groups) {
-                item("g$day") {
-                    Text(dayLabel(day), style = Type.label, color = Tokens.muted, modifier = Modifier.padding(top = 10.dp, start = 4.dp))
+                item(key = "g$day", contentType = "day_header") {
+                    Text(dayLabel(day, today), style = Type.label, color = Tokens.muted, modifier = Modifier.padding(top = 10.dp, start = 4.dp))
                 }
-                items(entries, key = { it.id }) { entry ->
-                    HistoryRow(entry, onOpen = { openId = entry.id })
+                items(entries, key = { it.id }, contentType = { "history_row" }) { entry ->
+                    HistoryRow(
+                        entry = entry,
+                        inFlight = entry.id in retrying,
+                        zone = zone,
+                        context = context,
+                        clipboard = clipboard,
+                        onOpen = { openId = entry.id },
+                    )
                 }
             }
         }
         RecordButton(micOn, askMic, Modifier.align(Alignment.BottomEnd).padding(end = Gutter - 10.dp, bottom = 6.dp))
     }
 
-    val open = data.history.find { it.id == openId }
+    val open = remember(data.history, openId) { data.history.find { it.id == openId } }
     if (open != null) EntrySheet(open, data.suggestions) { openId = null }
 }
 
@@ -237,23 +271,21 @@ fun HomeScreen(data: StoreData, navigate: (Page) -> Unit) {
 private fun SetupCard(
     micOn: Boolean,
     a11yOn: Boolean,
-    overlayOn: Boolean,
     keyOn: Boolean,
     askMic: () -> Unit,
     openA11y: () -> Unit,
-    openOverlay: () -> Unit,
     openSettings: () -> Unit,
 ) {
-    val done = listOf(micOn, a11yOn, overlayOn, keyOn).count { it }
+    val steps = listOf(micOn, a11yOn, keyOn)
+    val done = steps.count { it }
     Card(Modifier.fillMaxWidth()) {
         Eyebrow("Get set up")
         Spacer(Modifier.height(6.dp))
-        Text("$done of 4 done", style = Type.sectionTitle, color = Tokens.ink)
+        Text("$done of ${steps.size} done", style = Type.sectionTitle, color = Tokens.ink)
         Spacer(Modifier.height(6.dp))
         SetupItem(micOn, "Allow the microphone", "Reverseuno listens only while you dictate.", "Allow", askMic)
         SetupItem(a11yOn, "Turn on the accessibility service", "It sees the text field and types what you say.", "Turn on", openA11y)
-        SetupItem(overlayOn, "Allow display over other apps", "Keeps the bubble alive in other apps.", "Allow", openOverlay)
-        SetupItem(keyOn, "Add a transcription key", "Deepgram, xAI, or OpenRouter. Any one works.", "Add key", openSettings)
+        SetupItem(keyOn, "Add a Deepgram key", "Live speech-to-text with Deepgram Nova-3.", "Add key", openSettings)
     }
 }
 
@@ -271,14 +303,13 @@ private fun SetupItem(done: Boolean, title: String, detail: String, action: Stri
 
 /** The bubble's state in one line; the dot is green only while the bubble is really live. */
 @Composable
-private fun BubbleStatus(live: Boolean, a11yOn: Boolean, overlayOn: Boolean) {
+private fun BubbleStatus(live: Boolean, a11yOn: Boolean) {
     Row(Modifier.padding(start = 4.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         Box(Modifier.size(7.dp).background(if (live) Tokens.green else Tokens.muted, CircleShape))
         Text(
             when {
                 live -> "Ready"
                 !a11yOn -> "Bubble off. Turn on the accessibility service."
-                !overlayOn -> "Bubble off. Allow display over other apps."
                 else -> "Bubble hidden. Show it in Settings."
             },
             style = Type.small, color = Tokens.inkSoft,
@@ -291,22 +322,17 @@ private fun BubbleStatus(live: Boolean, a11yOn: Boolean, overlayOn: Boolean) {
 private fun RecordButton(micOn: Boolean, askMic: () -> Unit, modifier: Modifier) {
     val context = LocalContext.current
     val state by HubDictation.state.collectAsState()
-    val levels = remember { mutableStateListOf<Float>().apply { repeat(WAVEFORM_BARS) { add(0f) } } }
-    LaunchedEffect(state.level, state.phase) {
-        if (state.phase == HubPhase.LISTENING) {
-            levels.add(state.level)
-            if (levels.size > WAVEFORM_BARS) levels.removeAt(0)
-        }
-    }
     val bubble = when (state.phase) {
         HubPhase.LISTENING -> BubbleState.RECORDING
         HubPhase.WORKING -> BubbleState.PROCESSING
         else -> BubbleState.IDLE
     }
     DictationBubble(
-        bubble, levels, "",
-        modifier
-            .clip(RoundedCornerShape(20.dp))
+        bubble,
+        levelsProvider = { HubDictation.currentLevels() },
+        message = "",
+        modifier = modifier
+            .clip(RoundedCornerShape(24.dp))
             .clickable(
                 enabled = state.phase != HubPhase.WORKING,
                 role = Role.Button,
@@ -430,8 +456,7 @@ private fun WeekCard(week: List<Pair<LocalDate, Int>>, totalWords: Int) {
 }
 
 @Composable
-private fun SuggestionCard(s: Suggestion) {
-    val context = LocalContext.current
+private fun SuggestionCard(s: Suggestion, context: android.content.Context) {
     Card(Modifier.fillMaxWidth(), background = Tokens.lavender.copy(alpha = 0.12f), padding = PaddingValues(14.dp)) {
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             Icon(Lucide.Wand, null, Modifier.size(18.dp).padding(top = 2.dp), tint = Tokens.violet)
@@ -450,30 +475,67 @@ private fun SuggestionCard(s: Suggestion) {
 }
 
 @Composable
-private fun HistoryRow(entry: DictationEntry, onOpen: () -> Unit) {
-    val context = LocalContext.current
-    val clipboard = LocalClipboardManager.current
+private fun HistoryRow(
+    entry: DictationEntry,
+    inFlight: Boolean,
+    zone: ZoneId,
+    context: android.content.Context,
+    clipboard: androidx.compose.ui.platform.ClipboardManager,
+    onOpen: () -> Unit,
+) {
+    val waiting = entry.status != EntryStatus.DONE
+    // Keyed by entry: a recycled row must not inherit another entry's open confirmation.
+    var confirmDelete by remember(entry.id) { mutableStateOf(false) }
     Card(
         Modifier.fillMaxWidth(),
         flat = true,
-        background = if (entry.error != null) Tokens.redSoft.copy(alpha = 0.25f) else null,
+        background = if (entry.error != null || entry.status == EntryStatus.FAILED) Tokens.redSoft.copy(alpha = 0.25f) else null,
         padding = PaddingValues(start = 16.dp, top = 13.dp, end = 6.dp, bottom = 4.dp),
-        onClick = onOpen,
+        // A pending or failed entry has no text to edit yet.
+        onClick = if (waiting) ({}) else onOpen,
     ) {
-        Text(entry.text, style = Type.body, color = Tokens.ink, maxLines = 3, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(end = 10.dp))
+        val body = when {
+            inFlight || entry.status == EntryStatus.PENDING -> "Transcribing…"
+            entry.status == EntryStatus.FAILED -> "Not transcribed · ${entry.error ?: "unknown error"}"
+            else -> entry.text
+        }
+        Text(body, style = Type.body, color = if (waiting) Tokens.inkSoft else Tokens.ink, maxLines = 3, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(end = 10.dp))
         Spacer(Modifier.height(6.dp))
-        Text("${timeOf(entry.createdAt)} · ${appLabel(entry)} · ${duration(entry.durationMs)}", style = Type.hint, color = Tokens.muted)
+        Text("${timeOf(entry.createdAt, zone)} · ${appLabel(context, entry)} · ${duration(entry.durationMs)}", style = Type.hint, color = Tokens.muted)
         Row(verticalAlignment = Alignment.CenterVertically) {
             Row(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                Chip(entry.cleanup.label)
-                if (entry.editedText != null) Chip("edited", bg = Tokens.lavender.copy(alpha = 0.18f), fg = Tokens.ink)
-                if (entry.error != null) Chip("failed", bg = Tokens.redSoft, fg = Tokens.red)
-                else if (!entry.inserted) Chip("saved only")
+                when (entry.status) {
+                    EntryStatus.PENDING -> Chip("pending")
+                    EntryStatus.FAILED -> Chip(if (entry.attempts > 1) "failed ×${entry.attempts}" else "failed", bg = Tokens.redSoft, fg = Tokens.red)
+                    EntryStatus.DONE -> {
+                        if (entry.asrMs > 0) Chip("${entry.asrMs} ms", mono = true)
+                        if (entry.editedText != null) Chip("edited", bg = Tokens.lavender.copy(alpha = 0.18f), fg = Tokens.ink)
+                        if (entry.error != null) Chip("failed", bg = Tokens.redSoft, fg = Tokens.red)
+                        else if (!entry.inserted) Chip("saved only")
+                    }
+                }
             }
-            IconBtn(Lucide.Copy, "Copy", { clipboard.setText(AnnotatedString(entry.text)); toast(context, "Copied to clipboard") })
-            IconBtn(Lucide.Star, if (entry.flagged) "Unflag" else "Flag", { Store.updateHistory(entry.id) { it.copy(flagged = !it.flagged) } }, tint = if (entry.flagged) Tokens.accent else Tokens.inkSoft)
-            IconBtn(Lucide.Pencil, "Edit", onOpen)
-            IconBtn(Lucide.Trash2, "Delete", { Store.deleteHistory(entry.id); toast(context, "Dictation deleted") }, tint = Tokens.red)
+            AnimatedContent(targetState = confirmDelete, label = "delete_confirm") { confirming ->
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (confirming) {
+                        // Deleting also removes the recording, which for a failed dictation is the only copy.
+                        Btn("Cancel", { confirmDelete = false }, size = BtnSize.SM)
+                        Spacer(Modifier.width(8.dp))
+                        Btn("Delete", { Store.deleteHistory(entry.id); toast(context, "Dictation deleted") }, variant = BtnVariant.DANGER, size = BtnSize.SM)
+                        Spacer(Modifier.width(10.dp))
+                    } else {
+                        if (waiting) {
+                            if (inFlight) IconBtn(Lucide.LoaderCircle, "Retrying", {})
+                            else if (entry.audioPath != null) IconBtn(Lucide.RotateCcw, "Retry", { HistoryRetry.retry(context, entry.id) { toast(context, it) } }, tint = BrandAccent)
+                        } else {
+                            IconBtn(Lucide.Copy, "Copy", { clipboard.setText(AnnotatedString(entry.text)); toast(context, "Copied to clipboard") })
+                            IconBtn(Lucide.Star, if (entry.flagged) "Unflag" else "Flag", { Store.updateHistory(entry.id) { it.copy(flagged = !it.flagged) } }, tint = if (entry.flagged) BrandAccent else Tokens.inkSoft)
+                            IconBtn(Lucide.Pencil, "Edit", onOpen)
+                        }
+                        IconBtn(Lucide.Trash2, "Delete", { confirmDelete = true }, tint = Tokens.red)
+                    }
+                }
+            }
         }
     }
 }
@@ -486,8 +548,8 @@ private fun EntrySheet(entry: DictationEntry, suggestions: List<Suggestion>, onC
     val clipboard = LocalClipboardManager.current
     val openedAt = remember { System.currentTimeMillis() }
     var editing by remember { mutableStateOf(false) }
+    var confirmDelete by remember { mutableStateOf(false) }
     var text by remember { mutableStateOf(entry.text) }
-    var showRaw by remember { mutableStateOf(false) }
     ModalBottomSheet(onDismissRequest = onClose, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true), containerColor = Tokens.paper2) {
         Column(Modifier.verticalScroll(rememberScrollState()).navigationBarsPadding().padding(horizontal = Gutter).padding(bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
             Row(verticalAlignment = Alignment.Top) {
@@ -514,7 +576,12 @@ private fun EntrySheet(entry: DictationEntry, suggestions: List<Suggestion>, onC
                 } else {
                     Btn("Copy", { clipboard.setText(AnnotatedString(entry.text)); toast(context, "Copied to clipboard") }, variant = BtnVariant.SOFT, size = BtnSize.SM, icon = Lucide.Copy)
                     Btn("Edit", { text = entry.text; editing = true }, variant = BtnVariant.SOFT, size = BtnSize.SM, icon = Lucide.Pencil)
-                    Btn("Delete", { Store.deleteHistory(entry.id); toast(context, "Dictation deleted"); onClose() }, variant = BtnVariant.DANGER, size = BtnSize.SM, icon = Lucide.Trash2)
+                    if (confirmDelete) {
+                        Btn("Cancel", { confirmDelete = false }, size = BtnSize.SM)
+                        Btn("Delete", { Store.deleteHistory(entry.id); toast(context, "Dictation deleted"); onClose() }, variant = BtnVariant.DANGER, size = BtnSize.SM, icon = Lucide.Trash2)
+                    } else {
+                        Btn("Delete", { confirmDelete = true }, variant = BtnVariant.SOFT, size = BtnSize.SM, icon = Lucide.Trash2)
+                    }
                 }
             }
 
@@ -534,27 +601,13 @@ private fun EntrySheet(entry: DictationEntry, suggestions: List<Suggestion>, onC
                 }
             }
 
-            Card(Modifier.fillMaxWidth(), flat = true, padding = PaddingValues(14.dp), onClick = { showRaw = !showRaw }) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(if (showRaw) "Hide raw transcript" else "Show raw transcript", style = Type.label, color = Tokens.ink, modifier = Modifier.weight(1f))
-                    Chip(if (showRaw) "raw" else "polished")
-                }
-                if (showRaw) {
-                    Spacer(Modifier.height(10.dp))
-                    Text(entry.rawText, style = Type.sub, color = Tokens.inkSoft)
-                }
-            }
-
             Column {
                 listOf(
-                    "App" to appLabel(entry),
+                    "App" to appLabel(context, entry),
                     "Spoken" to duration(entry.durationMs),
                     "Words" to "${entry.wordCount}",
                     "Language" to entry.language.ifEmpty { "auto" },
-                    "Cleanup" to entry.cleanup.label,
-                    "Style" to entry.style.label,
-                    "ASR" to if (entry.asrMs > 0) "${entry.asrMs} ms" else "n/a",
-                    "Polish" to if (entry.formatMs > 0) "${entry.formatMs} ms" else "n/a",
+                    "ASR" to if (entry.asrMs > 0) "${entry.asrMs} ms" else "—",
                     "Model" to entry.model.ifEmpty { entry.provider },
                     "Total" to duration(entry.totalMs),
                 ).forEach { (k, v) ->

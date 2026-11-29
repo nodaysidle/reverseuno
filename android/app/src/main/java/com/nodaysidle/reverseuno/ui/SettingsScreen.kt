@@ -17,7 +17,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -32,7 +31,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
-import com.nodaysidle.reverseuno.core.LANGUAGE_OPTIONS
+import com.nodaysidle.reverseuno.core.KEEP_DAYS_OPTIONS
 import com.nodaysidle.reverseuno.core.Store
 import com.nodaysidle.reverseuno.core.StoreData
 import com.nodaysidle.reverseuno.dictation.HubDictation
@@ -41,8 +40,9 @@ import com.nodaysidle.reverseuno.security.KeyVault
 import com.nodaysidle.reverseuno.security.Secret
 import com.nodaysidle.reverseuno.service.BubbleRuntime
 import com.nodaysidle.reverseuno.stt.ProviderApi
-import com.nodaysidle.reverseuno.stt.SttModel
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 private sealed interface KeyTest {
     data object Idle : KeyTest
@@ -76,14 +76,15 @@ fun SettingsScreen(data: StoreData) {
 
     val exportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
-        val ok = runCatching {
-            context.contentResolver.openOutputStream(uri)!!.use { it.write(Store.exportJson().toByteArray()) }
-        }.isSuccess
-        toast(context, if (ok) "Exported" else "Could not export")
+        scope.launch {
+            val ok = withContext(Dispatchers.IO) {
+                runCatching {
+                    context.contentResolver.openOutputStream(uri)!!.use { it.write(Store.exportJson().toByteArray()) }
+                }.isSuccess
+            }
+            toast(context, if (ok) "Exported" else "Could not export")
+        }
     }
-
-    var sttModels by remember { mutableStateOf<List<SttModel>>(emptyList()) }
-    LaunchedEffect(Unit) { sttModels = ProviderApi.openRouterSttModels(context) }
 
     val hub by HubDictation.state.collectAsState()
     var confirmClear by remember { mutableStateOf(false) }
@@ -112,7 +113,7 @@ fun SettingsScreen(data: StoreData) {
             Section("Dictation", "The bubble, the microphone, and the language you speak.") {
                 SettingRow(
                     "Floating bubble",
-                    "Appears above the keyboard in any text field. Tap to start and stop, hold to talk.",
+                    "A small dot at the screen edge. It opens into the pill when you type; tap to start and stop, hold to talk.",
                     divider = false,
                 ) {
                     Toggle(settings.bubble.enabled, {
@@ -126,27 +127,23 @@ fun SettingsScreen(data: StoreData) {
                         Btn("Open settings", { SystemSetup.openAccessibility(context) }, size = BtnSize.SM)
                     }
                 }
-                SettingRow("Display over other apps", "Keeps the bubble alive outside reverseuno, even if the accessibility service restarts.") {
+                SettingRow("Display over other apps", "Optional. The bubble runs inside the accessibility service; this only keeps a dot up (tap it to finish setup) while that service is off.") {
                     Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         StatusChip(overlayOn, "On", "Off")
                         if (!overlayOn) Btn("Allow", { SystemSetup.openOverlay(context) }, size = BtnSize.SM)
                     }
+                }
+                SettingRow("Bubble position", "Drag the bubble to move it; drop it on the X to hide it in that app until you leave it. This puts it back on the right edge.") {
+                    Btn("Reset", {
+                        BubbleRuntime.resetPosition(context)
+                        toast(context, "Bubble moved back to the right edge")
+                    }, size = BtnSize.SM)
                 }
                 SettingRow("Microphone", "Audio is recorded only while the bubble is listening.") {
                     Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         StatusChip(micGranted, "Granted", "Not granted")
                         if (!micGranted) Btn("Grant", { micLauncher.launch(Manifest.permission.RECORD_AUDIO) }, size = BtnSize.SM)
                     }
-                }
-                SettingRow(
-                    "Language",
-                    "Auto-detect works across languages. Pick one only to force it.",
-                ) {
-                    Select(
-                        settings.stt.language,
-                        LANGUAGE_OPTIONS.map { it.value to it.label },
-                        { v -> Store.updateSettings { it.copy(stt = it.stt.copy(language = v)) } },
-                    )
                 }
                 SettingRow(
                     "Test the pipeline",
@@ -168,44 +165,12 @@ fun SettingsScreen(data: StoreData) {
         }
 
         item {
-            Section("Providers", "Keys stay in this phone's keystore. Audio streams to the selected provider; OpenRouter is the one-shot fallback. Cleanup goes to Claude Haiku, with DeepSeek as a fallback.") {
-                SettingRow("Live transcription", "Streams while you speak and shows interim words. Turn it off to send one file after you stop.", divider = false, stacked = true) {
-                    Column(verticalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
-                        Toggle(
-                            settings.stt.streaming,
-                            { v -> Store.updateSettings { it.copy(stt = it.stt.copy(streaming = v)) } },
-                            "Stream audio",
-                        )
-                        if (settings.stt.streaming) {
-                            Select(
-                                settings.stt.provider,
-                                listOf("deepgram" to "Deepgram Nova-3", "xai" to "xAI Grok Voice"),
-                                { v -> Store.updateSettings { it.copy(stt = it.stt.copy(provider = v)) } },
-                            )
-                        }
-                    }
+            Section("Provider", "Keys stay in this phone's keystore. Deepgram Nova-3 streams live while you speak and handles retries directly.") {
+                SettingRow("Deepgram API key", "Nova-3 live streaming with smart formatting and keyterm prompting.", divider = false, stacked = true) {
+                    KeyRow(Secret.DEEPGRAM, resume)
                 }
-                SettingRow("Deepgram", "Streaming key (dg-…). Nova-3 with keyterm prompting.", stacked = true) {
-                    KeyRow(Secret.DEEPGRAM, "dg-…", resume)
-                }
-                SettingRow("xAI", "Streaming key (xai-…). Grok Voice Transcribe 2.0, 38 languages, smart turn.", stacked = true) {
-                    KeyRow(Secret.XAI, "xai-…", resume)
-                }
-                SettingRow("Speech-to-text fallback", "One-shot OpenRouter request when streaming is off or fails.", stacked = true) {
-                    KeyRow(Secret.OPENROUTER, "sk-or-…", resume)
-                }
-                SettingRow("Fallback model", "Loaded live from OpenRouter.") {
-                    val current = settings.stt.model
-                    val options = sttModels.map { it.id to it.label }.let { list ->
-                        if (list.any { it.first == current }) list else listOf(current to current) + list
-                    }
-                    Select(current, options, { v -> Store.updateSettings { it.copy(stt = it.stt.copy(model = v)) } })
-                }
-                SettingRow("Anthropic", "Cleanup with ${settings.format.anthropicModel}. Tidies every transcript after speech-to-text.", stacked = true) {
-                    KeyRow(Secret.ANTHROPIC, "sk-ant-…", resume)
-                }
-                SettingRow("DeepSeek fallback", "Used only when Anthropic fails or times out: ${settings.format.deepseekModel} (V4.1 Flash).", stacked = true) {
-                    KeyRow(Secret.DEEPSEEK, "sk-…", resume)
+                SettingRow("Compress retry uploads", "Sends Ogg/Opus (~8x smaller than WAV) on offline retries. Falls back to WAV if rejected.") {
+                    Toggle(settings.stt.compressUploads, { v -> Store.updateSettings { it.copy(stt = it.stt.copy(compressUploads = v)) } }, "Compress retry uploads")
                 }
             }
         }
@@ -252,7 +217,18 @@ fun SettingsScreen(data: StoreData) {
 
         item {
             Section("History", "Stored on this phone only.") {
-                SettingRow("Keep last", "Older dictations are dropped past this count.", divider = false) {
+                SettingRow("Keep dictations for", "Older ones are removed. A dictation that still needs a retry is always kept.", divider = false) {
+                    Select(
+                        settings.history.keepDays,
+                        KEEP_DAYS_OPTIONS.let { l -> if (l.any { it.first == settings.history.keepDays }) l else l + (settings.history.keepDays to "${settings.history.keepDays} days") },
+                        { v ->
+                            Store.updateSettings { it.copy(history = it.history.copy(keepDays = v)) }
+                            val removed = Store.pruneExpired()
+                            if (removed > 0) toast(context, "Removed $removed older ${if (removed == 1) "dictation" else "dictations"}")
+                        },
+                    )
+                }
+                SettingRow("Keep last", "Older dictations are dropped past this count.") {
                     Select(
                         settings.history.maxEntries,
                         listOf(100, 250, 500, 1000, 2500).let { l ->
@@ -299,10 +275,11 @@ private fun StatusChip(ok: Boolean, on: String, off: String) =
 
 /** Masked key field with Save, Test and Clear. The key is read from and written to KeyVault only. */
 @Composable
-private fun KeyRow(secret: Secret, placeholder: String, resume: Int) {
+private fun KeyRow(secret: Secret, resume: Int) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    var stored by remember(resume) { mutableStateOf(KeyVault.get(context, secret)) }
+    val keyVersion by KeyVault.version.collectAsState()
+    val stored = remember(resume, keyVersion) { KeyVault.getCached(context, secret) }
     var input by remember { mutableStateOf("") }
     var test by remember { mutableStateOf<KeyTest>(KeyTest.Idle) }
 
@@ -324,14 +301,13 @@ private fun KeyRow(secret: Secret, placeholder: String, resume: Int) {
         }
         Input(
             input, { input = it },
-            if (stored.isNotEmpty()) "Replace key ($placeholder)" else placeholder,
+            if (stored.isNotEmpty()) "Replace API key" else "Paste API key",
             Modifier.fillMaxWidth(),
             visualTransformation = PasswordVisualTransformation(),
         )
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Btn("Save", {
                 KeyVault.set(context, secret, input)
-                stored = KeyVault.get(context, secret)
                 input = ""
                 test = KeyTest.Idle
                 toast(context, "${secret.label} key saved")
@@ -354,7 +330,6 @@ private fun KeyRow(secret: Secret, placeholder: String, resume: Int) {
             }, size = BtnSize.SM, enabled = stored.isNotEmpty() && test != KeyTest.Running)
             Btn("Clear", {
                 KeyVault.set(context, secret, "")
-                stored = ""
                 test = KeyTest.Idle
                 toast(context, "${secret.label} key cleared")
             }, variant = BtnVariant.DANGER, size = BtnSize.SM, enabled = stored.isNotEmpty())
