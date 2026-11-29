@@ -7,42 +7,23 @@ import android.view.Gravity
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.VelocityTracker
+import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.view.animation.DecelerateInterpolator
 import android.widget.FrameLayout
-import androidx.compose.animation.core.Spring
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.spring
-import androidx.compose.animation.core.tween
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateListOf
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.setValue
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.platform.ComposeView
 import androidx.core.animation.doOnEnd
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleOwner
-import androidx.lifecycle.LifecycleRegistry
-import androidx.lifecycle.setViewTreeLifecycleOwner
-import androidx.savedstate.SavedStateRegistry
-import androidx.savedstate.SavedStateRegistryController
-import androidx.savedstate.SavedStateRegistryOwner
-import androidx.savedstate.setViewTreeSavedStateRegistryOwner
 import com.nodaysidle.reverseuno.ui.BubbleState
-import com.nodaysidle.reverseuno.ui.DictationBubble
 import com.nodaysidle.reverseuno.ui.WAVEFORM_BARS
 import kotlin.math.abs
 
 /**
- * Accessibility-overlay window hosting the Compose dictation bubble.
- * Collapsed while there is no text field it can fill: a small dot at the screen edge.
- * [expand] opens it into the pill when an editable field is focused.
- * Tap toggles recording, a long press records until release, a drag slides it up or down its edge.
- * Dropping it on the target that appears at the bottom while dragging dismisses it.
- * It moves above the keyboard while the keyboard would cover it, and stays hidden while locked.
+ * Accessibility-overlay window hosting the pure-Canvas [FloatingPillView].
+ *
+ * Uses fixed discrete window sizes per state (44dp×44dp resting dot, 124dp×52dp active pill,
+ * 148dp×52dp error/setup) so recording → processing → done performs zero WindowManager relayouts
+ * and zero SurfaceFlinger buffer reallocations. Hidden windows set [View.GONE] to drop the
+ * SurfaceFlinger layer completely.
  */
 class FloatingMicOverlay(
     context: Context,
@@ -56,25 +37,23 @@ class FloatingMicOverlay(
 
     private val windowManager = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
     private val prefs = context.getSharedPreferences("reverseuno", Context.MODE_PRIVATE)
-    private val owner = OverlayLifecycleOwner()
+    private val pillView = FloatingPillView(context)
 
-    var state by mutableStateOf(BubbleState.IDLE)
+    var state: BubbleState = BubbleState.IDLE
         private set
     /** See [setState]. */
     private var sticky = false
-    var expanded by mutableStateOf(false)
+    var expanded: Boolean = false
         private set
     /** Set after a dictation: the pill rests as the dot until the user taps it again. */
     private var latchedClosed = false
-    private var message by mutableStateOf("")
-    private var composeRevealed by mutableStateOf(false)
-    private var bubblePressed by mutableStateOf(false)
+    private var message: String = ""
     private val levels = FloatArray(WAVEFORM_BARS)
 
     private val params: WindowManager.LayoutParams
     private var isAttached = false
     private var initialY = 0
-    /** params.x is the distance from this edge, so wider states (messages) grow away from it and stay on screen. */
+    /** params.x is the distance from this edge, so wider states grow away from it and stay on screen. */
     private var dockedRight = prefs.getBoolean(PREF_DOCKED_RIGHT, true)
     private var initialTouchX = 0f
     private var initialTouchY = 0f
@@ -94,6 +73,7 @@ class FloatingMicOverlay(
     private val dismissTarget by lazy { DismissTarget(context, windowType) }
     private var overDismiss = false
     private var revealed = false
+    private var windowHidden = true
     private var yAnimator: ValueAnimator? = null
     private val concealRunnable = Runnable { conceal() }
     private val holdRunnable = Runnable {
@@ -111,54 +91,23 @@ class FloatingMicOverlay(
         }
         isClickable = true
         clipChildren = false
-        setViewTreeLifecycleOwner(owner)
-        setViewTreeSavedStateRegistryOwner(owner)
-        val view = ComposeView(context)
+        visibility = View.GONE
+
+        pillView.alpha = 0f
+        pillView.scaleX = HIDDEN_SCALE
+        pillView.scaleY = HIDDEN_SCALE
         addView(
-            view.apply {
-                setContent {
-                    val restingAlpha = when {
-                        state != BubbleState.IDLE -> 1f
-                        expanded -> PILL_ALPHA
-                        else -> DOT_ALPHA
-                    }
-                    val alpha by animateFloatAsState(
-                        if (composeRevealed) restingAlpha else 0f,
-                        tween(if (composeRevealed) FADE_IN_MS else FADE_OUT_MS),
-                        label = "alpha",
-                        finishedListener = { if (it == 0f && !revealed) setWindowHidden(true) },
-                    )
-                    val scale by animateFloatAsState(
-                        when {
-                            !composeRevealed -> HIDDEN_SCALE
-                            bubblePressed -> PRESSED_SCALE
-                            else -> 1f
-                        },
-                        spring(dampingRatio = 0.78f, stiffness = Spring.StiffnessMedium),
-                        label = "scale",
-                    )
-                    DictationBubble(
-                        state,
-                        { levels },
-                        message,
-                        expanded = expanded,
-                        modifier = Modifier.graphicsLayer {
-                            this.alpha = alpha
-                            scaleX = scale
-                            scaleY = scale
-                        },
-                    )
-                }
-            },
-            LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT),
+            pillView,
+            LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT),
         )
 
+        val initialSize = pillWindowSizeDp(state)
         params = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.WRAP_CONTENT,
-            WindowManager.LayoutParams.WRAP_CONTENT,
+            dp(initialSize.widthDp),
+            dp(initialSize.heightDp),
             windowType,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
-            PixelFormat.TRANSLUCENT
+            PixelFormat.TRANSLUCENT,
         ).apply {
             gravity = edgeGravity()
             // Screen coordinates, so y lines up with the IME window bounds.
@@ -175,13 +124,15 @@ class FloatingMicOverlay(
     fun show() {
         if (isAttached) return
         runCatching {
-            setWindowHidden(!revealed)
+            setWindowHidden(!revealed, applyNow = false)
             windowManager.addView(this, params)
             isAttached = true
             post {
                 clampToScreen()
                 updateLayout()
-                composeRevealed = revealed
+                if (revealed) {
+                    animatePillReveal()
+                }
             }
         }
     }
@@ -190,6 +141,8 @@ class FloatingMicOverlay(
     fun hide() {
         if (!isAttached) return
         removeCallbacks(concealRunnable)
+        removeCallbacks(holdRunnable)
+        pillView.animate().cancel()
         yAnimator?.cancel()
         snapAnimator?.cancel()
         velocityTracker?.recycle()
@@ -198,7 +151,8 @@ class FloatingMicOverlay(
         runCatching { windowManager.removeView(this) }
         isAttached = false
         revealed = false
-        composeRevealed = false
+        windowHidden = true
+        visibility = View.GONE
     }
 
     /** Carries the visible state over when the window moves to another host (accessibility overlay <-> app overlay). */
@@ -234,11 +188,12 @@ class FloatingMicOverlay(
 
     /** Requested visibility; a non-idle dictation state keeps the bubble visible regardless. */
     fun setVisible(visible: Boolean) {
+        if (visibleRequested == visible) return
         visibleRequested = visible
         applyVisibility()
     }
 
-    /** Opens the dot into the pill when an editable field is focused; folds it back when not. */
+    /** Kept for BubbleRuntime compatibility; idle always renders as the compact edge dot. */
     fun expand(value: Boolean) {
         if (value) {
             if (latchedClosed) return
@@ -259,10 +214,6 @@ class FloatingMicOverlay(
         expanded = value
         updateContentDescription()
         applyVisibility()
-        post {
-            clampToScreen()
-            updateLayout()
-        }
     }
 
     /** After a dictation the control goes back to the small dot, at its corner. */
@@ -281,30 +232,49 @@ class FloatingMicOverlay(
         message = text
         sticky = stickyState
         if (newState != BubbleState.RECORDING) levels.fill(0f)
+
+        pillView.updateState(newState, text)
+
+        val targetSize = pillWindowSizeDp(newState)
+        val targetW = dp(targetSize.widthDp)
+        val targetH = dp(targetSize.heightDp)
+        val sizeChanged = params.width != targetW || params.height != targetH
+        if (sizeChanged) {
+            params.width = targetW
+            params.height = targetH
+            params.y = dockY()
+            clampToScreen()
+            updateLayout()
+        }
+
+        if (revealed) {
+            pillView.animate()
+                .alpha(restingAlpha())
+                .setDuration(FADE_IN_MS)
+                .start()
+        }
+
         updateContentDescription()
         applyVisibility()
-        applyDock(animate = true)
+        if (!sizeChanged) {
+            applyDock(animate = true)
+        }
         if (newState == BubbleState.IDLE && previous != BubbleState.IDLE) collapseToDot()
     }
 
-    /** Live words while recording; ignored outside RECORDING so a final state is never overwritten. */
-    fun pushInterim(text: String) {
-        if (state != BubbleState.RECORDING) return
-        if (message == text) return
-        message = text
-        updateContentDescription()
-    }
-
-    /** Mic level 0..1 from the recorder; feeds the scrolling waveform without recomposition. */
+    /** Mic level 0..1 from the recorder; feeds the 30 fps Canvas waveform with zero layout churn. */
     fun pushLevel(normalized: Float) {
         if (state != BubbleState.RECORDING) return
         System.arraycopy(levels, 1, levels, 0, WAVEFORM_BARS - 1)
         levels[WAVEFORM_BARS - 1] = normalized.coerceIn(0f, 1f)
+        pillView.updateLevels(levels)
     }
 
     fun haptic() {
         performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
     }
+
+    private fun restingAlpha(): Float = if (state != BubbleState.IDLE) 1f else DOT_ALPHA
 
     private fun applyVisibility() {
         val want = !locked && (visibleRequested || (state != BubbleState.IDLE && !sticky))
@@ -319,32 +289,47 @@ class FloatingMicOverlay(
     private fun reveal() {
         if (revealed) return
         revealed = true
-        setWindowHidden(false)
-        composeRevealed = true
+        setWindowHidden(false, applyNow = true)
+        animatePillReveal()
+    }
+
+    private fun animatePillReveal() {
+        pillView.animate().cancel()
+        pillView.animate()
+            .alpha(restingAlpha())
+            .scaleX(1f)
+            .scaleY(1f)
+            .setDuration(FADE_IN_MS)
+            .withEndAction(null)
+            .start()
     }
 
     private fun conceal() {
         if (!revealed) return
         revealed = false
-        composeRevealed = false
+        pillView.animate().cancel()
+        pillView.animate()
+            .alpha(0f)
+            .scaleX(HIDDEN_SCALE)
+            .scaleY(HIDDEN_SCALE)
+            .setDuration(FADE_OUT_MS)
+            .withEndAction {
+                if (!revealed) setWindowHidden(true, applyNow = true)
+            }
+            .start()
     }
 
-    private fun setWindowHidden(hidden: Boolean) {
+    private fun setWindowHidden(hidden: Boolean, applyNow: Boolean) {
+        if (windowHidden == hidden && visibility == (if (hidden) View.GONE else View.VISIBLE)) return
+        windowHidden = hidden
+        visibility = if (hidden) View.GONE else View.VISIBLE
         params.alpha = if (hidden) 0f else 1f
         params.flags = if (hidden) {
             params.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
         } else {
             params.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
         }
-        if (isAttached) updateLayout()
-    }
-
-    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
-        super.onSizeChanged(w, h, oldw, oldh)
-        if (!isAttached || oldw == 0) return
-        params.y = dockY()
-        clampToScreen()
-        updateLayout()
+        if (applyNow && isAttached) updateLayout()
     }
 
     private fun applyDock(animate: Boolean) {
@@ -355,11 +340,12 @@ class FloatingMicOverlay(
     /** Resting place: the edge y the user dragged it to (default upper third), lifted above a covering keyboard. */
     private fun dockY(): Int {
         val saved = prefs.getInt(PREF_EDGE_Y, (screenHeight() * DOCK_Y_FRACTION).toInt())
-        val height = measuredHeight.takeIf { it > 0 } ?: dp(56)
+        val height = currentWindowHeight()
         return dockedY(saved, minY(), maxY(), height, keyboardTop, dp(KEYBOARD_GAP_DP))
     }
 
     private fun moveToY(y: Int, animate: Boolean) {
+        if (params.y == y) return
         yAnimator?.cancel()
         snapAnimator?.cancel()
         if (!animate || !isAttached) {
@@ -393,10 +379,10 @@ class FloatingMicOverlay(
                 initialY = params.y
                 initialTouchX = event.rawX
                 initialTouchY = event.rawY
-                bubblePressed = true
+                animatePressed(true)
 
                 val screenW = screenWidth()
-                val bubbleW = measuredWidth.takeIf { it > 0 } ?: dp(56)
+                val bubbleW = currentWindowWidth()
                 dragStartScreenX = if (dockedRight) screenW - params.x - bubbleW else params.x
                 dragStartScreenY = params.y
 
@@ -419,14 +405,14 @@ class FloatingMicOverlay(
                 }
                 if (isDragging) {
                     val screenW = screenWidth()
-                    val bubbleW = measuredWidth.takeIf { it > 0 } ?: dp(56)
+                    val bubbleW = currentWindowWidth()
+                    val bubbleH = currentWindowHeight()
                     val edgeMargin = dp(10)
 
                     params.gravity = Gravity.TOP or Gravity.START
                     params.x = (dragStartScreenX + dx.toInt()).coerceIn(edgeMargin, screenW - bubbleW - edgeMargin)
-                    params.y = (dragStartScreenY + dy.toInt()).coerceIn(minY(), screenHeight() - (measuredHeight.takeIf { it > 0 } ?: dp(56)))
+                    params.y = (dragStartScreenY + dy.toInt()).coerceIn(minY(), screenHeight() - bubbleH)
                     updateLayout()
-                    val bubbleH = measuredHeight.takeIf { it > 0 } ?: dp(56)
                     val over = inDismissZone(params.x + bubbleW / 2, params.y + bubbleH / 2, screenW, screenHeight(), dismissTarget.zoneHeightPx)
                     if (over != overDismiss) {
                         overDismiss = over
@@ -437,7 +423,7 @@ class FloatingMicOverlay(
             }
             MotionEvent.ACTION_UP -> {
                 removeCallbacks(holdRunnable)
-                bubblePressed = false
+                animatePressed(false)
                 if (isDragging) {
                     velocityTracker?.computeCurrentVelocity(1000)
                     val xVel = velocityTracker?.xVelocity ?: 0f
@@ -459,7 +445,7 @@ class FloatingMicOverlay(
             }
             MotionEvent.ACTION_CANCEL -> {
                 removeCallbacks(holdRunnable)
-                bubblePressed = false
+                animatePressed(false)
                 velocityTracker?.recycle()
                 velocityTracker = null
                 if (isHoldRecording) {
@@ -473,6 +459,16 @@ class FloatingMicOverlay(
             }
         }
         return true
+    }
+
+    private fun animatePressed(pressed: Boolean) {
+        if (!revealed) return
+        val target = if (pressed) PRESSED_SCALE else 1f
+        pillView.animate()
+            .scaleX(target)
+            .scaleY(target)
+            .setDuration(if (pressed) 80L else 120L)
+            .start()
     }
 
     /** Dropped on the target: fade out and go back to the saved edge position (not where it was dropped). */
@@ -491,7 +487,7 @@ class FloatingMicOverlay(
     private fun endDragWithFling(xVel: Float) {
         isDragging = false
         val screenW = screenWidth()
-        val bubbleW = measuredWidth.takeIf { it > 0 } ?: dp(56)
+        val bubbleW = currentWindowWidth()
         val edgeMargin = dp(10)
         val currentLeft = params.x
         val centerX = currentLeft + bubbleW / 2
@@ -529,9 +525,12 @@ class FloatingMicOverlay(
         }
     }
 
+    private fun currentWindowWidth(): Int = params.width.takeIf { it > 0 } ?: dp(44)
+    private fun currentWindowHeight(): Int = params.height.takeIf { it > 0 } ?: dp(44)
+
     private fun minY(): Int = dp(44)
     private fun maxY(): Int {
-        val bubbleH = measuredHeight.takeIf { it > 0 } ?: dp(56)
+        val bubbleH = currentWindowHeight()
         return (screenHeight() - bubbleH - dp(70)).coerceAtLeast(dp(44))
     }
 
@@ -548,12 +547,15 @@ class FloatingMicOverlay(
     }
 
     private fun updateContentDescription() {
-        contentDescription = when (state) {
+        val next = when (state) {
             BubbleState.IDLE -> "Start dictation. Hold to talk."
             BubbleState.RECORDING -> "Stop dictation"
             BubbleState.PROCESSING -> "Transcribing"
             BubbleState.SUCCESS -> "Text inserted"
             BubbleState.COPIED, BubbleState.ERROR, BubbleState.SETUP -> message
+        }
+        if (contentDescription != next) {
+            contentDescription = next
         }
     }
 
@@ -573,32 +575,17 @@ class FloatingMicOverlay(
         private const val PREF_DOCKED_RIGHT = "floating_bubble_docked_right"
         private const val PREF_DOCK_VERSION = "floating_bubble_dock_version"
         private const val HIDE_GRACE_MS = 150L
-        private const val FADE_IN_MS = 150
-        private const val FADE_OUT_MS = 120
+        private const val FADE_IN_MS = 140L
+        private const val FADE_OUT_MS = 110L
         private const val MOVE_MS = 180L
         private const val HOLD_THRESHOLD_MS = 300L
-        private const val PILL_ALPHA = 0.92f
-        private const val DOT_ALPHA = 0.8f
+        private const val DOT_ALPHA = 0.85f
         private const val DOCK_Y_FRACTION = 0.28f
         private const val DOCK_VERSION = 2
         private const val KEYBOARD_GAP_DP = 12
         private const val HIDDEN_SCALE = 0.9f
         private const val PRESSED_SCALE = 0.94f
     }
-}
-
-/** A service has no lifecycle Compose can attach to; this one stays resumed for the overlay's lifetime. */
-private class OverlayLifecycleOwner : SavedStateRegistryOwner {
-    private val registry = LifecycleRegistry(this)
-    private val savedState = SavedStateRegistryController.create(this)
-
-    init {
-        savedState.performRestore(null)
-        registry.currentState = Lifecycle.State.RESUMED
-    }
-
-    override val lifecycle: Lifecycle get() = registry
-    override val savedStateRegistry: SavedStateRegistry get() = savedState.savedStateRegistry
 }
 
 /** A press arms hold-to-talk on the resting pill, and on a sticky retry message (hold starts a new dictation). */

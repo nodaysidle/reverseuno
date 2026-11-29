@@ -16,12 +16,18 @@ data class SttResult(val text: String, val language: String)
 
 private const val MAX_REST_KEYTERMS = 50
 
-internal fun deepgramRestUrl(model: String, language: String, keyterms: List<String>): String {
+internal fun deepgramRestUrl(
+    model: String,
+    language: String,
+    keyterms: List<String>,
+    languageHints: List<String> = emptyList(),
+): String {
     val builder = "https://api.eu.deepgram.com/v1/listen".toHttpUrl().newBuilder()
         .addQueryParameter("model", model)
         .addQueryParameter("smart_format", "true")
         .addQueryParameter("punctuate", "true")
-        .addQueryParameter("language", "en")
+        .addQueryParameter("mip_opt_out", "true")
+    applyDeepgramLanguage(builder, language, languageHints)
     keyterms.asSequence()
         .map { it.trim() }
         .filter { it.isNotEmpty() }
@@ -48,12 +54,18 @@ class DeepgramRestClient(
     private val model: String = "nova-3",
     private val client: OkHttpClient = HTTP,
 ) {
-    suspend fun transcribe(audio: File, language: String, keyterms: List<String>, compressed: File? = null): SttResult =
+    suspend fun transcribe(
+        audio: File,
+        language: String,
+        keyterms: List<String>,
+        compressed: File? = null,
+        languageHints: List<String> = emptyList(),
+    ): SttResult =
         withContext(Dispatchers.IO) {
             require(apiKey.isNotBlank()) { "Deepgram API key is missing" }
             require(audio.length() > 0) { "No audio to transcribe" }
 
-            val url = deepgramRestUrl(model, language, keyterms)
+            val url = deepgramRestUrl(model, language, keyterms, languageHints)
             var (code, payload) = sendWithRetry(url, compressed ?: audio)
             if (compressed != null && shouldResendAsWav(code)) {
                 Log.w(TAG, "Deepgram rejected .${compressed.extension} ($code); sending the WAV")

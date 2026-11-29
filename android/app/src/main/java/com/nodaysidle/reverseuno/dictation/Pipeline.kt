@@ -4,6 +4,7 @@ import android.content.Context
 import android.util.Log
 import com.nodaysidle.reverseuno.core.DictationEntry
 import com.nodaysidle.reverseuno.core.EntryStatus
+import com.nodaysidle.reverseuno.core.Settings
 import com.nodaysidle.reverseuno.core.Store
 import com.nodaysidle.reverseuno.core.applyDictionary
 import com.nodaysidle.reverseuno.core.expandSnippet
@@ -13,8 +14,12 @@ import com.nodaysidle.reverseuno.core.wordCount
 import com.nodaysidle.reverseuno.security.KeyVault
 import com.nodaysidle.reverseuno.security.Secret
 import com.nodaysidle.reverseuno.stt.DeepgramRestClient
+import com.nodaysidle.reverseuno.stt.DeepgramStreamingClient
 import com.nodaysidle.reverseuno.stt.OpusEncoder
+import com.nodaysidle.reverseuno.stt.StreamingStt
 import com.nodaysidle.reverseuno.stt.SttResult
+import com.nodaysidle.reverseuno.stt.VoxtralRestClient
+import com.nodaysidle.reverseuno.stt.VoxtralStreamingClient
 import java.io.File
 import java.util.UUID
 import kotlinx.coroutines.Dispatchers
@@ -32,46 +37,88 @@ data class Transcript(
     val model: String = "nova-3",
 )
 
+const val PROVIDER_DEEPGRAM = "deepgram"
+const val PROVIDER_MISTRAL = "mistral"
+
+data class ActiveStream(val client: StreamingStt, val provider: String, val model: String)
+
 /**
  * The dictation pipeline:
- * transcribe (Deepgram Nova-3 streaming, or direct Deepgram REST on retry/fallback) -> sanitize -> snippet -> dictionary spellings.
+ * transcribe (Deepgram Nova-3 or Mistral Voxtral 3 streaming, with REST retry & cross-provider fallback)
+ * -> sanitize -> snippet -> dictionary spellings.
  */
 class Pipeline(private val context: Context) {
 
-    /** Null when Deepgram is configured; otherwise what the bubble should say. */
-    fun setupProblem(): String? =
-        if (KeyVault.get(context, Secret.DEEPGRAM).isNotBlank()) null else "Add a Deepgram key"
+    /** Null when the selected STT provider is configured; otherwise what the bubble should say. */
+    fun setupProblem(): String? {
+        val provider = Store.settings.stt.provider
+        return if (provider == PROVIDER_MISTRAL) {
+            if (KeyVault.get(context, Secret.MISTRAL).isNotBlank()) null else "Add a Mistral key"
+        } else {
+            if (KeyVault.get(context, Secret.DEEPGRAM).isNotBlank()) null else "Add a Deepgram key"
+        }
+    }
+
+    /** Opens a live WebSocket stream for the configured STT provider, or null if key missing/setup throws. */
+    fun createStreamer(settings: Settings, keyterms: List<String>): ActiveStream? {
+        val stt = settings.stt
+        return if (stt.provider == PROVIDER_MISTRAL) {
+            val key = KeyVault.get(context, Secret.MISTRAL).takeIf { it.isNotBlank() } ?: return null
+            runCatching {
+                val model = stt.mistralRealtimeModel.ifBlank { "voxtral-mini-transcribe-realtime-3" }
+                ActiveStream(
+                    client = VoxtralStreamingClient(key, stt.language, keyterms, model),
+                    provider = PROVIDER_MISTRAL,
+                    model = model,
+                )
+            }.onFailure { Log.w(TAG, "Mistral streaming setup failed: ${it.message}") }.getOrNull()
+        } else {
+            val key = KeyVault.get(context, Secret.DEEPGRAM).takeIf { it.isNotBlank() } ?: return null
+            runCatching {
+                val model = stt.model.ifBlank { "nova-3" }
+                ActiveStream(
+                    client = DeepgramStreamingClient(key, stt.language, keyterms, model, stt.languageHints),
+                    provider = PROVIDER_DEEPGRAM,
+                    model = model,
+                )
+            }.onFailure { Log.w(TAG, "Deepgram streaming setup failed: ${it.message}") }.getOrNull()
+        }
+    }
 
     /**
      * [streamed] is the result of the live stream when it produced text; it skips the REST call.
-     * Null when nothing was said. Throws when transcription fails, and throws [WRONG_LANGUAGE]
-     * when the transcript is still outside `stt.allowedLanguages` after the strict second try.
+     * Null when nothing was said. Throws when transcription fails.
      */
     suspend fun process(
         audio: File,
         target: Target,
         streamed: SttResult? = null,
         streamedMs: Long = 0L,
-        streamedProvider: String = "deepgram",
+        streamedProvider: String = "",
         streamedModel: String = "",
     ): Transcript? {
         val settings = Store.settings
         val data = Store.data.value
-        val deepgramKey = KeyVault.get(context, Secret.DEEPGRAM)
         val keyterms = preferredSpellings(data.dictionary, settings.stt.keytermLimit)
-        var stt: SttResult
-        var asrMs: Long
-        val provider = streamedProvider.ifBlank { "deepgram" }
-        val model = streamedModel.ifBlank { settings.stt.model }
+        val stt: SttResult
+        val asrMs: Long
+        var provider: String
+        var model: String
         if (streamed != null) {
             stt = streamed
             asrMs = streamedMs
+            provider = streamedProvider.ifBlank { settings.stt.provider }
+            model = streamedModel.ifBlank {
+                if (provider == PROVIDER_MISTRAL) settings.stt.mistralRealtimeModel else settings.stt.model
+            }
         } else {
             val asrStarted = System.currentTimeMillis()
             val compressed = if (settings.stt.compressUploads && audio.length() > OPUS_MIN_WAV_BYTES) compressForUpload(audio) else null
             try {
-                stt = DeepgramRestClient(deepgramKey, model)
-                    .transcribe(audio, settings.stt.language, keyterms, compressed)
+                val (res, usedProvider, usedModel) = transcribeRestWithFallback(audio, compressed, settings, keyterms)
+                stt = res
+                provider = usedProvider
+                model = usedModel
             } finally {
                 compressed?.delete()
             }
@@ -91,12 +138,63 @@ class Pipeline(private val context: Context) {
         return Transcript(final, stt.language, asrMs, provider, model)
     }
 
+    private suspend fun transcribeRestWithFallback(
+        audio: File,
+        compressed: File?,
+        settings: Settings,
+        keyterms: List<String>,
+    ): Triple<SttResult, String, String> {
+        val primary = if (settings.stt.provider == PROVIDER_MISTRAL) PROVIDER_MISTRAL else PROVIDER_DEEPGRAM
+        val secondary = if (primary == PROVIDER_MISTRAL) PROVIDER_DEEPGRAM else PROVIDER_MISTRAL
+        val primaryKey = keyFor(primary)
+        val secondaryKey = keyFor(secondary)
+
+        if (primaryKey.isNotBlank()) {
+            try {
+                return runRest(primary, primaryKey, audio, compressed, settings, keyterms)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (secondaryKey.isBlank()) throw e
+                Log.w(TAG, "$primary REST failed (${e.message}); falling back to $secondary")
+                return runRest(secondary, secondaryKey, audio, compressed, settings, keyterms)
+            }
+        }
+        if (secondaryKey.isNotBlank()) {
+            return runRest(secondary, secondaryKey, audio, compressed, settings, keyterms)
+        }
+        error(if (primary == PROVIDER_MISTRAL) "Mistral API key is missing" else "Deepgram API key is missing")
+    }
+
+    private suspend fun runRest(
+        provider: String,
+        apiKey: String,
+        audio: File,
+        compressed: File?,
+        settings: Settings,
+        keyterms: List<String>,
+    ): Triple<SttResult, String, String> = if (provider == PROVIDER_MISTRAL) {
+        val model = settings.stt.mistralBatchModel.ifBlank { "voxtral-small-transcribe-3-0" }
+        val result = VoxtralRestClient(apiKey, model)
+            .transcribe(audio, settings.stt.language, keyterms, compressed)
+        Triple(result, PROVIDER_MISTRAL, model)
+    } else {
+        val model = settings.stt.model.ifBlank { "nova-3" }
+        val result = DeepgramRestClient(apiKey, model)
+            .transcribe(audio, settings.stt.language, keyterms, compressed, settings.stt.languageHints)
+        Triple(result, PROVIDER_DEEPGRAM, model)
+    }
+
+    private fun keyFor(provider: String): String =
+        KeyVault.get(context, if (provider == PROVIDER_MISTRAL) Secret.MISTRAL else Secret.DEEPGRAM)
+
     /** Text as it should be typed: with the trailing space desktop adds between dictations. */
     fun forInsertion(text: String): String =
         if (Store.settings.insert.appendSpace && !text.last().isWhitespace()) "$text " else text
 
-    /** True when the direct Deepgram REST path can run for retries and dropped-stream recovery. */
-    fun hasOneShot(): Boolean = KeyVault.get(context, Secret.DEEPGRAM).isNotBlank()
+    /** True when at least one REST provider has a saved key for retries and dropped-stream recovery. */
+    fun hasOneShot(): Boolean =
+        KeyVault.get(context, Secret.DEEPGRAM).isNotBlank() || KeyVault.get(context, Secret.MISTRAL).isNotBlank()
 
     /**
      * Saves the recording as a pending entry before transcription starts, so a failure, a crash or

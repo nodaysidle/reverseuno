@@ -167,10 +167,11 @@ fun HomeScreen(data: StoreData, navigate: (Page) -> Unit) {
         onPauseOrDispose {}
     }
     val keyVersion by KeyVault.version.collectAsState()
+    val activeSecret = if (data.settings.stt.provider == "mistral") Secret.MISTRAL else Secret.DEEPGRAM
     val micOn = remember(tick) { SystemSetup.hasMic(context) }
     val a11yOn = remember(tick) { SystemSetup.isAccessibilityOn(context) }
-    val keyOn = remember(tick, keyVersion) {
-        KeyVault.getCached(context, Secret.DEEPGRAM).isNotBlank()
+    val keyOn = remember(tick, keyVersion, activeSecret) {
+        KeyVault.getCached(context, activeSecret).isNotBlank()
     }
     val micLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { tick++ }
     val askMic = { micLauncher.launch(Manifest.permission.RECORD_AUDIO) }
@@ -201,7 +202,7 @@ fun HomeScreen(data: StoreData, navigate: (Page) -> Unit) {
             if (!micOn || !a11yOn || !keyOn) {
                 item(key = "setup", contentType = "setup") {
                     SetupCard(
-                        micOn, a11yOn, keyOn,
+                        micOn, a11yOn, keyOn, activeSecret,
                         askMic,
                         { SystemSetup.openAccessibility(context) },
                         { navigate(Page.SETTINGS) },
@@ -272,12 +273,19 @@ private fun SetupCard(
     micOn: Boolean,
     a11yOn: Boolean,
     keyOn: Boolean,
+    activeSecret: Secret,
     askMic: () -> Unit,
     openA11y: () -> Unit,
     openSettings: () -> Unit,
 ) {
     val steps = listOf(micOn, a11yOn, keyOn)
     val done = steps.count { it }
+    val keyTitle = if (activeSecret == Secret.MISTRAL) "Add a Mistral key" else "Add a Deepgram key"
+    val keyDetail = if (activeSecret == Secret.MISTRAL) {
+        "Live speech-to-text with Mistral Voxtral 3."
+    } else {
+        "Live speech-to-text with Deepgram Nova-3."
+    }
     Card(Modifier.fillMaxWidth()) {
         Eyebrow("Get set up")
         Spacer(Modifier.height(6.dp))
@@ -285,7 +293,7 @@ private fun SetupCard(
         Spacer(Modifier.height(6.dp))
         SetupItem(micOn, "Allow the microphone", "Reverseuno listens only while you dictate.", "Allow", askMic)
         SetupItem(a11yOn, "Turn on the accessibility service", "It sees the text field and types what you say.", "Turn on", openA11y)
-        SetupItem(keyOn, "Add a Deepgram key", "Live speech-to-text with Deepgram Nova-3.", "Add key", openSettings)
+        SetupItem(keyOn, keyTitle, keyDetail, "Add key", openSettings)
     }
 }
 

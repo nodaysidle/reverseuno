@@ -44,6 +44,8 @@ object HubDictation {
     fun currentLevels(): FloatArray = _levels
     private var recorder: DictationAudioRecorder? = null
     private var streaming: StreamingStt? = null
+    private var streamProvider = PROVIDER_DEEPGRAM
+    private var streamModel = ""
     private var levelJob: Job? = null
     private var starting = false
     private var startedAt = 0L
@@ -80,11 +82,11 @@ object HubDictation {
                 return@launch show(HubPhase.ERROR, problem)
             }
             val settings = Store.settings
-            val key = withContext(Dispatchers.IO) { KeyVault.get(context, Secret.DEEPGRAM) }
             val keyterms = preferredSpellings(Store.data.value.dictionary, settings.stt.keytermLimit)
-            val stream = runCatching { DeepgramStreamingClient(key, settings.stt.language, keyterms, settings.stt.model) }
-                .onFailure { Log.w(TAG, "Streaming setup failed: ${it.message}") }
-                .getOrNull()
+            val active = withContext(Dispatchers.IO) { Pipeline(context).createStreamer(settings, keyterms) }
+            val stream = active?.client
+            streamProvider = active?.provider ?: settings.stt.provider
+            streamModel = active?.model ?: if (streamProvider == PROVIDER_MISTRAL) settings.stt.mistralRealtimeModel else settings.stt.model
             val rec = DictationAudioRecorder(context)
             val started = runCatching { rec.startAsync(onChunk = { chunk -> stream?.send(chunk) }) }
             starting = false
@@ -120,7 +122,8 @@ object HubDictation {
         val durationMs = System.currentTimeMillis() - startedAt
         _state.value = HubState(HubPhase.WORKING, "Transcribing")
         val pipeline = Pipeline(context)
-        val model = Store.settings.stt.model
+        val provider = streamProvider
+        val model = streamModel
         scope.launch {
             val audio = rec?.stopAsync()
             if (audio == null) {
@@ -140,7 +143,7 @@ object HubDictation {
             try {
                 val streamed: SttResult? = streamedDeferred.await()
                 val streamedMs = if (streamed != null) System.currentTimeMillis() - stopStarted else 0L
-                val transcript = pipeline.process(audio, Target(), streamed, streamedMs, "deepgram", model)
+                val transcript = pipeline.process(audio, Target(), streamed, streamedMs, provider, model)
                 if (transcript == null) {
                     pipeline.discard(entry.id)
                     show(HubPhase.ERROR, "No speech detected")

@@ -165,9 +165,31 @@ fun SettingsScreen(data: StoreData) {
         }
 
         item {
-            Section("Provider", "Keys stay in this phone's keystore. Deepgram Nova-3 streams live while you speak and handles retries directly.") {
-                SettingRow("Deepgram API key", "Nova-3 live streaming with smart formatting and keyterm prompting.", divider = false, stacked = true) {
+            Section("Provider", "Keys stay in this phone's keystore. Switch between Deepgram Nova-3 and Mistral Voxtral 3; retries fall back automatically if both keys are saved.") {
+                SettingRow("STT provider", "Live WebSocket streaming while you speak.", divider = false, stacked = true) {
+                    Segmented(
+                        settings.stt.provider,
+                        listOf("deepgram" to "Deepgram Nova-3", "mistral" to "Mistral Voxtral 3"),
+                        { v -> Store.updateSettings { it.copy(stt = it.stt.copy(provider = v)) } },
+                    )
+                }
+                SettingRow("Language", "Multi enables real-time English + Slovenian code-switching on Nova-3 and auto-detect on Voxtral 3.") {
+                    Select(
+                        settings.stt.language,
+                        listOf(
+                            "multi" to "Multi (EN + SL)",
+                            "en" to "English",
+                            "sl" to "Slovenian",
+                            "auto" to "Auto",
+                        ).let { l -> if (l.any { it.first == settings.stt.language }) l else l + (settings.stt.language to settings.stt.language) },
+                        { v -> Store.updateSettings { it.copy(stt = it.stt.copy(language = v)) } },
+                    )
+                }
+                SettingRow("Deepgram API key", "Nova-3 EU live streaming with keyterm prompting and EN+SL code-switching.", stacked = true) {
                     KeyRow(Secret.DEEPGRAM, resume)
+                }
+                SettingRow("Mistral API key", "Voxtral 3 realtime streaming and Small 3 batch retries with context bias.", stacked = true) {
+                    KeyRow(Secret.MISTRAL, resume)
                 }
                 SettingRow("Compress retry uploads", "Sends Ogg/Opus (~8x smaller than WAV) on offline retries. Falls back to WAV if rejected.") {
                     Toggle(settings.stt.compressUploads, { v -> Store.updateSettings { it.copy(stt = it.stt.copy(compressUploads = v)) } }, "Compress retry uploads")

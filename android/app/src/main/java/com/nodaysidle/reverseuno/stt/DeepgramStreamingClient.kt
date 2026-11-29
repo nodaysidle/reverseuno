@@ -51,19 +51,25 @@ internal fun parseDeepgramMessage(raw: String): DeepgramEvent = runCatching {
 }.getOrDefault(DeepgramEvent.Ignored)
 
 /** Nova-3 streaming endpoint (EU Frankfurt) for 16 kHz mono PCM16, tuned for lowest stop-to-text latency. */
-internal fun deepgramRequestUrl(model: String, language: String, keyterms: List<String>): String {
+internal fun deepgramRequestUrl(
+    model: String,
+    language: String,
+    keyterms: List<String>,
+    languageHints: List<String> = emptyList(),
+): String {
     // OkHttp's HttpUrl only carries http(s); Request.Builder turns it into the wss upgrade.
     val builder = "https://api.eu.deepgram.com/v1/listen".toHttpUrl().newBuilder()
         .addQueryParameter("model", model)
         .addQueryParameter("encoding", "linear16")
         .addQueryParameter("sample_rate", WAV_SAMPLE_RATE.toString())
         .addQueryParameter("channels", WAV_CHANNELS.toString())
-        .addQueryParameter("interim_results", "true")
+        .addQueryParameter("interim_results", "false")
         .addQueryParameter("smart_format", "true")
         .addQueryParameter("no_delay", "true")
         .addQueryParameter("punctuate", "true")
         .addQueryParameter("endpointing", "100")
-        .addQueryParameter("language", "en")
+        .addQueryParameter("mip_opt_out", "true")
+    applyDeepgramLanguage(builder, language, languageHints)
     keyterms.asSequence()
         .map { it.trim() }
         .filter { it.isNotEmpty() }
@@ -71,6 +77,30 @@ internal fun deepgramRequestUrl(model: String, language: String, keyterms: List<
         .take(MAX_KEYTERMS)
         .forEach { builder.addQueryParameter("keyterm", it) }
     return builder.build().toString().replaceFirst("https://", "wss://")
+}
+
+internal fun applyDeepgramLanguage(
+    builder: okhttp3.HttpUrl.Builder,
+    language: String,
+    languageHints: List<String>,
+) {
+    val clean = language.trim().lowercase()
+    when {
+        clean == "multi" -> {
+            builder.addQueryParameter("language", "multi")
+            languageHints.asSequence()
+                .map { it.trim().lowercase() }
+                .filter { it.isNotEmpty() }
+                .distinct()
+                .forEach { builder.addQueryParameter("language_hint", it) }
+        }
+        clean.isEmpty() || clean == "auto" -> {
+            builder.addQueryParameter("language", "multi")
+        }
+        else -> {
+            builder.addQueryParameter("language", clean)
+        }
+    }
 }
 
 private const val TAG = "DeepgramStream"
@@ -92,6 +122,7 @@ class DeepgramStreamingClient(
     private val language: String,
     private val keyterms: List<String>,
     private val model: String = "nova-3",
+    private val languageHints: List<String> = emptyList(),
     connect: (Request, WebSocketListener) -> WebSocket = { request, listener -> HTTP.newWebSocket(request, listener) },
 ) : StreamingStt {
     private val _interim = MutableStateFlow("")
@@ -113,7 +144,7 @@ class DeepgramStreamingClient(
     init {
         require(apiKey.isNotBlank()) { "Deepgram API key is missing" }
         val request = Request.Builder()
-            .url(deepgramRequestUrl(model, language, keyterms))
+            .url(deepgramRequestUrl(model, language, keyterms, languageHints))
             .header("Authorization", "Token $apiKey")
             .build()
         socket = connect(request, Listener())
@@ -145,23 +176,23 @@ class DeepgramStreamingClient(
         runCatching { ws.send(CLOSE_STREAM) }
         // No final flush or close from the server in time: the last results may be missing.
         val timedOut = withTimeoutOrNull(FINISH_TIMEOUT_MS) { closed.await() } == null
+        val finalText = synchronized(lock) { finals.toString().trim() }
         if (timedOut) {
             droppedAudio = true
-            logW("finish timed out after ${FINISH_TIMEOUT_MS}ms (finalsLen=${finals.length}, failure=$failure)")
+            logW("finish timed out after ${FINISH_TIMEOUT_MS}ms (finalsLen=${finalText.length}, failure=$failure)")
             runCatching { ws.cancel() }
         } else {
             logI("finish completed in ${System.currentTimeMillis() - finishStarted}ms (dropped=$droppedAudio, failure=$failure)")
             runCatching { ws.close(1000, "done") }
         }
         failure?.let { reason ->
-            if (finals.isBlank()) {
+            if (finalText.isBlank()) {
                 runCatching { ws.cancel() }
                 error("Deepgram: $reason")
             }
         }
-        val text = finals.toString().trim()
-        if (text.isBlank()) return null
-        return SttResult(text, detectedLanguage ?: language)
+        if (finalText.isBlank()) return null
+        return SttResult(finalText, detectedLanguage ?: language)
     }
 
     override fun cancel() {
@@ -186,8 +217,10 @@ class DeepgramStreamingClient(
                         val segment = event.text.trim()
                         if (segment.isNotEmpty() && segment != lastFinal) {
                             lastFinal = segment
-                            if (finals.isNotEmpty()) finals.append(' ')
-                            finals.append(segment)
+                            synchronized(lock) {
+                                if (finals.isNotEmpty()) finals.append(' ')
+                                finals.append(segment)
+                            }
                         }
                         _interim.value = ""
                     } else {
