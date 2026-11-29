@@ -216,17 +216,28 @@ fun Toggle(checked: Boolean, onChange: (Boolean) -> Unit, label: String) {
 
 /** .segmented: pill group, active item lifted on --surface with tactile feedback. */
 @Composable
-fun <T> Segmented(value: T, options: List<Pair<T, String>>, onChange: (T) -> Unit, modifier: Modifier = Modifier) {
+fun <T> Segmented(
+    value: T,
+    options: List<Pair<T, String>>,
+    onChange: (T) -> Unit,
+    modifier: Modifier = Modifier,
+    fillWidth: Boolean = false,
+) {
     val haptics = LocalHapticFeedback.current
     Row(
-        modifier.clip(Pill).background(Tokens.ink.copy(alpha = 0.06f)).padding(3.dp),
+        modifier
+            .then(if (fillWidth) Modifier.fillMaxWidth() else Modifier)
+            .clip(Pill)
+            .background(Tokens.ink.copy(alpha = 0.06f))
+            .padding(3.dp),
         horizontalArrangement = Arrangement.spacedBy(2.dp),
     ) {
         options.forEach { (option, label) ->
             val active = option == value
             Box(
                 Modifier
-                    .height(29.dp)
+                    .then(if (fillWidth) Modifier.weight(1f) else Modifier)
+                    .heightIn(min = if (fillWidth) 36.dp else 29.dp)
                     .clip(Pill)
                     .background(if (active) Tokens.surface else Color.Transparent)
                     .clickable(role = Role.Tab) {
@@ -235,10 +246,17 @@ fun <T> Segmented(value: T, options: List<Pair<T, String>>, onChange: (T) -> Uni
                             onChange(option)
                         }
                     }
-                    .padding(horizontal = 14.dp),
+                    .padding(horizontal = if (fillWidth) 10.dp else 14.dp, vertical = 6.dp),
                 contentAlignment = Alignment.Center,
             ) {
-                Text(label, style = Type.small, color = if (active) Tokens.ink else Tokens.inkSoft)
+                Text(
+                    label,
+                    style = Type.small,
+                    color = if (active) Tokens.ink else Tokens.inkSoft,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis,
+                )
             }
         }
     }
@@ -343,21 +361,34 @@ fun Input(
 
 /** .select: a field that opens a menu of [options]. */
 @Composable
-fun <T> Select(value: T, options: List<Pair<T, String>>, onChange: (T) -> Unit, modifier: Modifier = Modifier) {
+fun <T> Select(
+    value: T,
+    options: List<Pair<T, String>>,
+    onChange: (T) -> Unit,
+    modifier: Modifier = Modifier,
+    fillWidth: Boolean = false,
+) {
     var open by remember { mutableStateOf(false) }
-    Box(modifier) {
+    Box(modifier.then(if (fillWidth) Modifier.fillMaxWidth() else Modifier)) {
         Row(
             Modifier
-                .widthIn(min = 160.dp)
-                .height(44.dp)
+                .then(if (fillWidth) Modifier.fillMaxWidth() else Modifier.widthIn(min = 160.dp))
+                .heightIn(min = 44.dp)
                 .clip(RadiusSm)
                 .background(Tokens.surface)
                 .border(1.dp, Tokens.lineStrong, RadiusSm)
                 .clickable(role = Role.DropdownList) { open = true }
-                .padding(horizontal = 14.dp),
+                .padding(horizontal = 14.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text(options.firstOrNull { it.first == value }?.second ?: value.toString(), style = Type.body, color = Tokens.ink, modifier = Modifier.weight(1f, fill = false), maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(
+                options.firstOrNull { it.first == value }?.second ?: value.toString(),
+                style = Type.body,
+                color = Tokens.ink,
+                modifier = Modifier.weight(1f, fill = fillWidth),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
             // Fixed gap: a weighted spacer would split the free width with the label and cut it in half.
             Spacer(Modifier.width(10.dp))
             Icon(Lucide.ChevronDown, null, Modifier.size(16.dp), tint = Tokens.inkSoft)

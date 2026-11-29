@@ -165,15 +165,21 @@ fun SettingsScreen(data: StoreData) {
         }
 
         item {
-            Section("Provider", "Keys stay in this phone's keystore. Switch between Deepgram Nova-3 and Mistral Voxtral 3; retries fall back automatically if both keys are saved.") {
-                SettingRow("STT provider", "Live WebSocket streaming while you speak.", divider = false, stacked = true) {
+            Section("Provider", "Keys stay in this phone's keystore. Retries fall back to the other provider when both keys are saved.") {
+                SettingRow(
+                    "STT provider",
+                    if (settings.stt.provider == "mistral") "Mistral Voxtral 3 realtime streaming + Small 3 retries." else "Deepgram Nova-3 EU streaming + EN/SL code-switching.",
+                    divider = false,
+                    stacked = true,
+                ) {
                     Segmented(
                         settings.stt.provider,
-                        listOf("deepgram" to "Deepgram Nova-3", "mistral" to "Mistral Voxtral 3"),
+                        listOf("deepgram" to "Deepgram", "mistral" to "Mistral"),
                         { v -> Store.updateSettings { it.copy(stt = it.stt.copy(provider = v)) } },
+                        fillWidth = true,
                     )
                 }
-                SettingRow("Language", "Multi enables real-time English + Slovenian code-switching on Nova-3 and auto-detect on Voxtral 3.") {
+                SettingRow("Language", "Multi auto-switches English and Slovenian.", stacked = true) {
                     Select(
                         settings.stt.language,
                         listOf(
@@ -183,13 +189,14 @@ fun SettingsScreen(data: StoreData) {
                             "auto" to "Auto",
                         ).let { l -> if (l.any { it.first == settings.stt.language }) l else l + (settings.stt.language to settings.stt.language) },
                         { v -> Store.updateSettings { it.copy(stt = it.stt.copy(language = v)) } },
+                        fillWidth = true,
                     )
                 }
-                SettingRow("Deepgram API key", "Nova-3 EU live streaming with keyterm prompting and EN+SL code-switching.", stacked = true) {
-                    KeyRow(Secret.DEEPGRAM, resume)
+                SettingRow("Deepgram API key", "Nova-3 EU live streaming with keyterms.", stacked = true) {
+                    KeyRow(Secret.DEEPGRAM, resume, active = settings.stt.provider != "mistral")
                 }
-                SettingRow("Mistral API key", "Voxtral 3 realtime streaming and Small 3 batch retries with context bias.", stacked = true) {
-                    KeyRow(Secret.MISTRAL, resume)
+                SettingRow("Mistral API key", "Voxtral 3 realtime streaming with context bias.", stacked = true) {
+                    KeyRow(Secret.MISTRAL, resume, active = settings.stt.provider == "mistral")
                 }
                 SettingRow("Compress retry uploads", "Sends Ogg/Opus (~8x smaller than WAV) on offline retries. Falls back to WAV if rejected.") {
                     Toggle(settings.stt.compressUploads, { v -> Store.updateSettings { it.copy(stt = it.stt.copy(compressUploads = v)) } }, "Compress retry uploads")
@@ -297,7 +304,7 @@ private fun StatusChip(ok: Boolean, on: String, off: String) =
 
 /** Masked key field with Save, Test and Clear. The key is read from and written to KeyVault only. */
 @Composable
-private fun KeyRow(secret: Secret, resume: Int) {
+private fun KeyRow(secret: Secret, resume: Int, active: Boolean = false) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val keyVersion by KeyVault.version.collectAsState()
@@ -307,19 +314,22 @@ private fun KeyRow(secret: Secret, resume: Int) {
 
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            if (active) {
+                Chip("active", bg = Tokens.accent.copy(alpha = 0.16f), fg = Tokens.accent, dot = Tokens.accent)
+            }
             if (stored.isNotEmpty()) {
                 StatusChip(true, "saved", "")
                 Text(lastFour(stored), style = Type.mono, color = Tokens.muted)
             } else {
                 StatusChip(false, "", "not set")
             }
-            when (val t = test) {
-                is KeyTest.Ok -> Chip("ok · ${t.ms} ms", bg = Tokens.greenSoft, fg = Tokens.green)
-                is KeyTest.Rejected -> Chip("rejected · ${t.ms} ms", bg = Tokens.redSoft, fg = Tokens.red)
-                is KeyTest.Failed -> Chip("error · ${t.message}", bg = Tokens.redSoft, fg = Tokens.red)
-                KeyTest.Running -> Chip("testing…")
-                KeyTest.Idle -> Unit
-            }
+        }
+        when (val t = test) {
+            is KeyTest.Ok -> Chip("ok · ${t.ms} ms", bg = Tokens.greenSoft, fg = Tokens.green)
+            is KeyTest.Rejected -> Chip("rejected · ${t.ms} ms", bg = Tokens.redSoft, fg = Tokens.red)
+            is KeyTest.Failed -> Chip("error · ${t.message}", bg = Tokens.redSoft, fg = Tokens.red)
+            KeyTest.Running -> Chip("testing…")
+            KeyTest.Idle -> Unit
         }
         Input(
             input, { input = it },
