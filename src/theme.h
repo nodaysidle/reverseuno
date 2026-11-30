@@ -6,6 +6,28 @@
 #include <QProcess>
 #include <QTimer>
 
+// Omarchy theme colours; the defaults are used until (or unless) a theme is read.
+struct Palette {
+    QString accent = "#FFD60A";
+    bool dark = true;
+    QString background = "#0e0e10";
+    QString surface = "#17171a";
+    QString surfaceAlt = "#131316";
+    QString border = "#2a2a2f";
+    QString foreground = "#ffffff";
+    QString muted = "#a4a4ae";
+    QString danger = "#ff6b6b";
+    QString success = "#4cd964";
+    QString warning = "#f5a623";
+
+    bool operator==(const Palette &o) const {
+        return accent == o.accent && dark == o.dark && background == o.background && surface == o.surface &&
+               surfaceAlt == o.surfaceAlt && border == o.border && foreground == o.foreground && muted == o.muted &&
+               danger == o.danger && success == o.success && warning == o.warning;
+    }
+    bool operator!=(const Palette &o) const { return !(*this == o); }
+};
+
 class Theme : public QObject {
     Q_OBJECT
     Q_PROPERTY(QString accent READ accent NOTIFY changed)
@@ -29,26 +51,24 @@ public:
     explicit Theme(const QString &currentDirectory = {}, QObject *parent = nullptr, const QString &hyprctl = {});
     ~Theme() override;
 
-    QString accent() const { return m_accent; }
+    QString accent() const { return m_palette.accent; }
     QString accentForeground() const;
     int radius() const { return m_radius; }
-    bool dark() const { return m_dark; }
-    QString background() const { return m_background; }
-    QString surface() const { return m_surface; }
-    QString surfaceAlt() const { return m_surfaceAlt; }
-    QString border() const { return m_border; }
-    QString foreground() const { return m_foreground; }
-    QString muted() const { return m_muted; }
-    QString danger() const { return m_danger; }
-    QString success() const { return m_success; }
-    QString warning() const { return m_warning; }
+    bool dark() const { return m_palette.dark; }
+    QString background() const { return m_palette.background; }
+    QString surface() const { return m_palette.surface; }
+    QString surfaceAlt() const { return m_palette.surfaceAlt; }
+    QString border() const { return m_palette.border; }
+    QString foreground() const { return m_palette.foreground; }
+    QString muted() const { return m_palette.muted; }
+    QString danger() const { return m_palette.danger; }
+    QString success() const { return m_palette.success; }
+    QString warning() const { return m_palette.warning; }
     QString hudBackground() const;
     QString hudBorder() const;
     QString hudSilver() const;
 
     Q_INVOKABLE void refreshRounding();
-
-    static QString readAccent(const QString &path);
 
 signals:
     void changed();
@@ -58,17 +78,7 @@ private:
     void connectHyprSocket();
 
     QString m_directory;
-    QString m_accent = "#FFD60A";
-    bool m_dark = true;
-    QString m_background = "#0e0e10";
-    QString m_surface = "#17171a";
-    QString m_surfaceAlt = "#131316";
-    QString m_border = "#2a2a2f";
-    QString m_foreground = "#ffffff";
-    QString m_muted = "#a4a4ae";
-    QString m_danger = "#ff6b6b";
-    QString m_success = "#4cd964";
-    QString m_warning = "#f5a623";
+    Palette m_palette;
     QFileSystemWatcher m_watcher;
     QTimer m_debounce;
     QString m_hyprctl;

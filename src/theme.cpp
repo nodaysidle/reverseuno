@@ -19,20 +19,6 @@ double relativeLuminance(const QColor &c) {
     return .2126 * linear(c.redF()) + .7152 * linear(c.greenF()) + .0722 * linear(c.blueF());
 }
 
-struct Palette {
-    QString accent = "#FFD60A";
-    bool dark = true;
-    QString background = "#0e0e10";
-    QString surface = "#17171a";
-    QString surfaceAlt = "#131316";
-    QString border = "#2a2a2f";
-    QString foreground = "#ffffff";
-    QString muted = "#a4a4ae";
-    QString danger = "#ff6b6b";
-    QString success = "#4cd964";
-    QString warning = "#f5a623";
-};
-
 Palette readPalette(const QString &path) {
     Palette p;
     QFile file(path);
@@ -154,13 +140,9 @@ void Theme::refreshRounding() {
     m_roundingTimeout.start();
 }
 
-QString Theme::readAccent(const QString &path) {
-    return readPalette(path).accent;
-}
-
 // Black or white, whichever reads on the accent (WCAG relative luminance).
 QString Theme::accentForeground() const {
-    return relativeLuminance(QColor(m_accent)) > .179 ? "black" : "white";
+    return relativeLuminance(QColor(m_palette.accent)) > .179 ? "black" : "white";
 }
 
 namespace {
@@ -176,22 +158,22 @@ QString blendHex(const QColor &a, const QColor &b, double t) {
 // Dark floating pill surface: tracks dark Omarchy themes directly and stays
 // dark with a subtle live theme tint when a light Omarchy theme is active.
 QString Theme::hudBackground() const {
-    if (m_dark) {
-        const QColor bg(m_background);
-        return relativeLuminance(bg) > 0.06 ? blendHex(bg, QColor("#0c0d10"), 0.35) : m_background;
+    if (m_palette.dark) {
+        const QColor bg(m_palette.background);
+        return relativeLuminance(bg) > 0.06 ? blendHex(bg, QColor("#0c0d10"), 0.35) : m_palette.background;
     }
-    return blendHex(QColor("#141519"), QColor(m_accent), 0.10);
+    return blendHex(QColor("#141519"), QColor(m_palette.accent), 0.10);
 }
 
 QString Theme::hudBorder() const {
-    if (m_dark)
-        return m_border;
-    return blendHex(QColor("#2f323a"), QColor(m_accent), 0.22);
+    if (m_palette.dark)
+        return m_palette.border;
+    return blendHex(QColor("#2f323a"), QColor(m_palette.accent), 0.22);
 }
 
 QString Theme::hudSilver() const {
-    return m_dark ? blendHex(QColor("#cfd4de"), QColor(m_foreground), 0.35)
-                  : blendHex(QColor("#d4d8e2"), QColor(m_accent), 0.10);
+    return m_palette.dark ? blendHex(QColor("#cfd4de"), QColor(m_palette.foreground), 0.35)
+                         : blendHex(QColor("#d4d8e2"), QColor(m_palette.accent), 0.10);
 }
 
 void Theme::reload() {
@@ -214,24 +196,8 @@ void Theme::reload() {
             m_watcher.addPath(path);
 
     const Palette next = readPalette(m_directory + "/theme/colors.toml");
-    const bool paletteChanged = next.accent != m_accent || next.dark != m_dark ||
-                                next.background != m_background || next.surface != m_surface ||
-                                next.surfaceAlt != m_surfaceAlt || next.border != m_border ||
-                                next.foreground != m_foreground || next.muted != m_muted ||
-                                next.danger != m_danger || next.success != m_success ||
-                                next.warning != m_warning;
-    if (paletteChanged) {
-        m_accent = next.accent;
-        m_dark = next.dark;
-        m_background = next.background;
-        m_surface = next.surface;
-        m_surfaceAlt = next.surfaceAlt;
-        m_border = next.border;
-        m_foreground = next.foreground;
-        m_muted = next.muted;
-        m_danger = next.danger;
-        m_success = next.success;
-        m_warning = next.warning;
+    if (next != m_palette) {
+        m_palette = next;
         emit changed();
     }
 }

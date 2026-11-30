@@ -32,7 +32,7 @@ ApplicationWindow {
     property bool settingsVisible: false
     property bool setupVisible: false
     // Plain letters must not fire shortcuts while the user types a key or confirms a dialog.
-    readonly property bool typing: keyField.activeFocus || setupKeyField.activeFocus
+    readonly property bool typing: keyField.activeFocus || setupKeyField.activeFocus || vocabularyField.activeFocus
     readonly property bool plain: !typing && !quitDialog.visible
     readonly property bool narrow: width < 720
     readonly property bool listening: backend.state === "listening"
@@ -54,6 +54,10 @@ ApplicationWindow {
         : micDisconnected ? 1
         : backend.microphones.indexOf(backend.microphone) + 1
 
+    readonly property var providers: [
+        { code: "deepgram", text: qsTr("Deepgram (Nova-3)") },
+        { code: "mistral", text: qsTr("Mistral (Voxtral)") }
+    ]
     readonly property var languages: [
         { code: "auto", text: qsTr("Auto-detect") },
         { code: "en", text: "English" }, { code: "de", text: "Deutsch" },
@@ -648,10 +652,21 @@ ApplicationWindow {
                         Button { text: qsTr("Close"); flat: true; onClicked: win.openSettings(false) }
                     }
 
+                    Label { text: qsTr("Provider"); color: win.dim; font.pixelSize: 13 }
+                    ComboBox {
+                        id: providerCombo
+                        Layout.fillWidth: true
+                        model: win.providers
+                        textRole: "text"
+                        onModelChanged: currentIndex = win.indexOfCode(win.providers, backend.provider)
+                        onActivated: function (index) { backend.provider = win.providers[index].code }
+                        Binding on currentIndex { value: win.indexOfCode(win.providers, backend.provider) }
+                    }
+
                     TextField {
                         id: keyField
                         Layout.fillWidth: true
-                        placeholderText: qsTr("Deepgram API key")
+                        placeholderText: backend.provider === "mistral" ? qsTr("Mistral API key") : qsTr("Deepgram API key")
                         echoMode: TextInput.Password
                         selectByMouse: true
                         onAccepted: saveKey.clicked()
@@ -679,7 +694,9 @@ ApplicationWindow {
                         Layout.fillWidth: true
                         wrapMode: Text.WordWrap
                         color: win.dim
-                        text: backend.keyFromEnvironment ? qsTr("Using DEEPGRAM_API_KEY from the environment")
+                        text: backend.keyFromEnvironment
+                            ? (backend.provider === "mistral" ? qsTr("Using MISTRAL_API_KEY from the environment")
+                                                             : qsTr("Using DEEPGRAM_API_KEY from the environment"))
                             : backend.hasKey ? qsTr("A key is saved. It is never shown again.")
                             : qsTr("No key saved")
                     }
@@ -742,18 +759,25 @@ ApplicationWindow {
 
                     Label { text: qsTr("Vocabulary"); color: win.dim; font.pixelSize: 13 }
                     TextField {
+                        id: vocabularyField
                         Layout.fillWidth: true
                         placeholderText: qsTr("Words to spell exactly, separated by commas")
                         selectByMouse: true
                         text: backend.vocabulary
-                        onEditingFinished: backend.vocabulary = text
+                        // Show the saved (trimmed, de-duplicated) list again, even when it did not change.
+                        onEditingFinished: {
+                            backend.vocabulary = text
+                            text = Qt.binding(() => backend.vocabulary)
+                        }
                     }
 
                     Label {
                         Layout.fillWidth: true
                         wrapMode: Text.WordWrap
                         color: win.dim
-                        text: qsTr("Audio stays in memory and is sent to Deepgram only while you dictate.")
+                        text: backend.provider === "mistral"
+                            ? qsTr("Audio stays in memory and is sent to Mistral only while you dictate.")
+                            : qsTr("Audio stays in memory and is sent to Deepgram only while you dictate.")
                     }
                 }
             }
@@ -793,9 +817,11 @@ ApplicationWindow {
                     }
 
                     SetupRow {
-                        title: qsTr("Deepgram API key")
+                        title: backend.provider === "mistral" ? qsTr("Mistral API key") : qsTr("Deepgram API key")
                         ok: backend.hasKey
-                        detail: backend.keyFromEnvironment ? qsTr("DEEPGRAM_API_KEY is set in the environment")
+                        detail: backend.keyFromEnvironment
+                            ? (backend.provider === "mistral" ? qsTr("MISTRAL_API_KEY is set in the environment")
+                                                             : qsTr("DEEPGRAM_API_KEY is set in the environment"))
                             : backend.hasKey ? qsTr("A key is saved. It is never shown again.")
                             : qsTr("Paste your key. It is stored in a private file and never shown again.")
                         RowLayout {
@@ -803,7 +829,7 @@ ApplicationWindow {
                             TextField {
                                 id: setupKeyField
                                 Layout.fillWidth: true
-                                placeholderText: qsTr("Deepgram API key")
+                                placeholderText: backend.provider === "mistral" ? qsTr("Mistral API key") : qsTr("Deepgram API key")
                                 echoMode: TextInput.Password
                                 selectByMouse: true
                                 onAccepted: setupSaveKey.clicked()

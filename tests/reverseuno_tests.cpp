@@ -222,6 +222,8 @@ public:
                 socket->close();
                 return;
             }
+            if (mistral)
+                socket->sendTextMessage(R"({"type":"session.created"})");
             connect(socket, &QWebSocket::binaryMessageReceived, this, [this, socket](const QByteArray &frame) {
                 bytes += frame.size();
                 if ((mode == Normal || mode == ErrorAfterPartial) && !sentInterim) {
@@ -231,6 +233,16 @@ public:
             });
             connect(socket, &QWebSocket::textMessageReceived, this, [this, socket](const QString &message) {
                 texts << message;
+                if (mistral) {
+                    if (message.contains("input_audio.append") && !sentInterim) {
+                        sentInterim = true;
+                        socket->sendTextMessage(R"({"type":"transcription.text.delta","text":"hello "})");
+                        socket->sendTextMessage(R"({"type":"transcription.text.delta","text":"mistral"})");
+                    } else if (message.contains("input_audio.end") && mode == Normal) {
+                        socket->sendTextMessage(R"({"type":"transcription.done","text":"hello mistral!"})");
+                    }
+                    return;
+                }
                 if (message.contains("CloseStream") && mode == Normal) {
                     for (const QString &segment : finals)
                         socket->sendTextMessage(result(segment, true));
@@ -251,6 +263,7 @@ public:
     }
 
     Mode mode = Normal;
+    bool mistral = false;
     QStringList finals{"hello", "world"};
     QList<QNetworkRequest> requests;
     QStringList texts;
@@ -570,6 +583,25 @@ private slots:
         QCOMPARE(rig.read("autostart.lua"), Hypr::block(Hypr::Autostart, "/usr/bin/reverseuno").toUtf8());
         QCOMPARE(rig.backups("autostart.lua"), 0); // nothing to back up
         QVERIFY(Hypr::installed(Hypr::Autostart, "/usr/bin/reverseuno"));
+    }
+
+    void hyprKeepsOnlyTheThreeNewestBackups() {
+        HyprRig rig;
+        rig.write("bindings.lua", kPrefix + kOldBlock + kSuffix);
+        for (const char *old : {"bindings.lua.bak.50", "bindings.lua.bak.100", "bindings.lua.bak.200",
+                                "bindings.lua.bak.300-1", "bindings.lua.bak.300-2"})
+            rig.write(old, "old");
+        for (const char *other : {"bindings.lua.bak.7x", "bindings.lua.bak.1-", "other.lua.bak.1", "xbindings.lua.bak.1"})
+            rig.write(other, "keep");
+        QVERIFY(Hypr::install(Hypr::Bindings, "/usr/bin/reverseuno").ok);
+        QStringList left = QDir(rig.dir()).entryList({"bindings.lua.bak.*"}, QDir::Files);
+        for (const char *other : {"bindings.lua.bak.7x", "bindings.lua.bak.1-"})
+            QVERIFY(left.removeOne(other)); // not ours, so untouched
+        QCOMPARE(left.size(), 3);
+        QVERIFY(left.contains("bindings.lua.bak.300-1"));
+        QVERIFY(left.contains("bindings.lua.bak.300-2"));
+        QVERIFY(QFile::exists(rig.file("other.lua.bak.1")));
+        QVERIFY(QFile::exists(rig.file("xbindings.lua.bak.1")));
     }
 
     void hyprRefusesAnUnterminatedBlock() {
@@ -1016,6 +1048,7 @@ private slots:
             QCOMPARE(fixer.requests[0].headers.value("authorization"), QByteArray("Bearer or-key"));
             QVERIFY(fixer.requests[0].body.contains("nodaysidle, Hyprland"));
             QVERIFY(fixer.requests[0].body.contains("hello world"));
+            QVERIFY(fixer.requests[0].body.contains("never translate"));
         }
         QVERIFY(!SttConfig::buildStreamUrl("wss://x/v1/listen", "auto", {"a"}).toString().contains("keyterm"));
     }
@@ -1348,6 +1381,43 @@ private slots:
         QTRY_COMPARE_WITH_TIMEOUT(tools.clip(), QString("original-secret"), 2000);
     }
 
+    void cancelDuringThePasteStillRestoresTheClipboard() {
+        FakeTools tools;
+        writeFile(tools.path("clip"), "original-secret");
+
+        QTemporaryDir dir;
+        HttpFake http;
+        FakeCapture capture;
+        BackendOptions options;
+        options.configPath = dir.path() + "/config/config.json";
+        options.sttUrl = http.url();
+        options.sttWsUrl = kDeadWs;
+        options.settleMs = 0;
+        options.capture = &capture;
+        options.activeWindow = [] { return Paste::Window{"0x1", "firefox", "t"}; };
+        // Slow enough that cancel() lands while the paste is still running.
+        options.insert = [](const QString &text, const QString &mode, const Paste::Window &target) {
+            QThread::msleep(150);
+            return Paste::insert(text, mode, target);
+        };
+        Backend backend(options);
+        backend.setApiKey("test-key");
+
+        http.body = R"({"results":{"channels":[{"detected_language":"en","alternatives":[{"transcript":"first"}]}]}})";
+        QVERIFY(backend.start());
+        backend.pushPcm(sine(500));
+        QVERIFY(backend.stop());
+        QTRY_COMPARE_WITH_TIMEOUT(backend.state(), QString("inserting"), 8000);
+        QVERIFY(backend.cancel());
+        QCOMPARE(backend.state(), QString("idle"));
+
+        // The paste could not be stopped: the text lands, counts as delivered, and the old clipboard returns.
+        QTRY_COMPARE_WITH_TIMEOUT(tools.clip(), QString("first"), 3000);
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.unsaved(), 3000);
+        QCOMPARE(backend.state(), QString("idle"));
+        QTRY_COMPARE_WITH_TIMEOUT(tools.clip(), QString("original-secret"), 3000);
+    }
+
     void clearErrorResetsErrorState() {
         Rig rig;
         rig.backend->setApiKey({});
@@ -1357,6 +1427,88 @@ private slots:
         rig.backend->clearError();
         QVERIFY(rig.backend->error().isEmpty());
         QCOMPARE(rig.backend->state(), QString("idle"));
+    }
+
+    void mistralProviderConfigAndKeysPersist() {
+        QTemporaryDir dir;
+        const QString path = dir.path() + "/config.json";
+        Config cfg;
+        cfg.provider = "deepgram";
+        cfg.apiKey = "dg-key";
+        cfg.mistralApiKey = "ms-key";
+        QVERIFY(cfg.save(path).isEmpty());
+
+        Config loaded = Config::load(path);
+        QCOMPARE(loaded.provider, QString("deepgram"));
+        QCOMPARE(loaded.apiKey, QString("dg-key"));
+        QCOMPARE(loaded.mistralApiKey, QString("ms-key"));
+        const QByteArray savedDg = qgetenv("DEEPGRAM_API_KEY");
+        qunsetenv("DEEPGRAM_API_KEY");
+        QCOMPARE(loaded.effectiveKey(), QString("dg-key"));
+        if (!savedDg.isEmpty())
+            qputenv("DEEPGRAM_API_KEY", savedDg);
+
+        loaded.provider = "mistral";
+        QVERIFY(loaded.save(path).isEmpty());
+        Config reloaded = Config::load(path);
+        QCOMPARE(reloaded.provider, QString("mistral"));
+        const QByteArray savedMs = qgetenv("MISTRAL_API_KEY");
+        qunsetenv("MISTRAL_API_KEY");
+        QCOMPARE(reloaded.effectiveKey(), QString("ms-key"));
+        QVERIFY(!reloaded.keyFromEnvironment());
+        qputenv("MISTRAL_API_KEY", "env-ms-key");
+        QCOMPARE(reloaded.effectiveKey(), QString("env-ms-key"));
+        QVERIFY(reloaded.keyFromEnvironment());
+        if (savedMs.isEmpty())
+            qunsetenv("MISTRAL_API_KEY");
+        else
+            qputenv("MISTRAL_API_KEY", savedMs);
+    }
+
+    void mistralBatchSendsMultipartAndParsesTranscript() {
+        HttpFake http;
+        http.body = R"({"text":"hello mistral","language":"en"})";
+        Stt stt(http.url());
+        QSignalSpy spy(&stt, &Stt::finished);
+        stt.transcribe(SttConfig::wav(sine(400)), "ms-secret", "en", {"Omarchy", "Voxtral"}, SttProvider::Mistral);
+        QVERIFY(spy.wait(3000));
+        const auto result = spy.first().first().value<SttResult>();
+        QVERIFY(result.ok);
+        QCOMPARE(result.text, QString("hello mistral"));
+        QCOMPARE(result.language, QString("en"));
+        QCOMPARE(http.requests.size(), 1);
+        QCOMPARE(http.requests.first().headers.value("authorization"), QByteArray("Bearer ms-secret"));
+        QVERIFY(http.requests.first().body.contains("voxtral-mini-transcribe-3"));
+        QVERIFY(http.requests.first().body.contains("context_bias"));
+        QVERIFY(http.requests.first().body.contains("Omarchy"));
+    }
+
+    void mistralStreamProtocolAndFinish() {
+        WsFake ws;
+        ws.mistral = true;
+        SttStream stream(ws.url(), SttProvider::Mistral);
+        QSignalSpy interimSpy(&stream, &SttStream::interim);
+        QSignalSpy finishedSpy(&stream, &SttStream::finished);
+
+        stream.start("ms-secret", "en", {"Omarchy"});
+        stream.sendPcm(sine(100));
+        QTRY_VERIFY_WITH_TIMEOUT(ws.texts.size() >= 2, 3000);
+        QCOMPARE(ws.requests.first().rawHeader("Authorization"), QByteArray("Bearer ms-secret"));
+        QVERIFY(ws.texts[0].contains("session.update"));
+        // The live session gets the language and the vocabulary, like the batch request.
+        QVERIFY2(ws.texts[0].contains(R"("language":"en")"), qPrintable(ws.texts[0]));
+        QVERIFY2(ws.texts[0].contains(R"("context_bias":["Omarchy"])"), qPrintable(ws.texts[0]));
+        QVERIFY(ws.texts[1].contains("input_audio.append"));
+
+        QTRY_COMPARE_WITH_TIMEOUT(stream.text(), QString("hello mistral"), 2000);
+        QVERIFY(interimSpy.count() >= 1);
+
+        stream.finish();
+        QVERIFY(finishedSpy.wait(2000));
+        QVERIFY(ws.texts.last().contains("input_audio.end"));
+        const auto result = finishedSpy.first().first().value<SttResult>();
+        QVERIFY(result.ok);
+        QCOMPARE(result.text, QString("hello mistral!"));
     }
 };
 

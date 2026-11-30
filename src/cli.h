@@ -14,7 +14,6 @@ struct CliOptions {
     QTextStream *err = nullptr;
 };
 
-bool isHeadlessCommand(const QString &command);
 // args: everything after the program name. Returns the exit code, 0 or 1 (2 for a bad command line).
 int runCli(const QStringList &args, const CliOptions &options);
 // Tells a running instance to show its window; false when none runs.

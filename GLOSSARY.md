@@ -13,7 +13,7 @@ The audio captured during one session. Held in memory only, never written to dis
 _Avoid_: Recording, audio file
 
 **Transcript**:
-The text Deepgram returns for a session. It is what gets inserted and shown.
+The text the speech provider (Deepgram or Mistral) returns for a session. It is what gets inserted and shown.
 _Avoid_: Final text, raw text, output
 
 **Target window**:
@@ -25,7 +25,7 @@ How the transcript reaches the target window: paste, type, or copy only.
 _Avoid_: Paste mode (it is only one of three)
 
 **Stream**:
-The live WebSocket to Deepgram while the key is held.
+The live WebSocket to the speech provider while the key is held.
 
 **Batch request**:
 One request with the whole clip. The fallback when the stream fails or returns nothing, and what `transcribe` uses.

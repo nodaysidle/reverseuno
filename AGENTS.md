@@ -2,7 +2,7 @@
 
 ## Rules
 
-- No audio on disk (frames stay in memory); no analytics or telemetry. API keys are never logged or echoed to the window; each goes only to its own service (Deepgram; OpenRouter for the opt-in "Fix misheard words" pass, which sends transcript text, never audio).
+- No audio on disk (frames stay in memory); no analytics or telemetry. API keys are never logged or echoed to the window; each goes only to its own service (Deepgram or Mistral, whichever is the chosen provider; OpenRouter for the opt-in "Fix misheard words" pass, which sends transcript text, never audio).
 - Hyprland config is edited only by the Setup buttons, inside the managed marked blocks.
 - Every visible string is `qsTr`/`tr` with a key in `src/i18n/en.json` (a test enforces it).
 - No file dialogs; if one is ever needed use `org.freedesktop.portal.FileChooser`, never `QFileDialog`.

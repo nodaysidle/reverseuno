@@ -44,6 +44,7 @@ class Backend : public QObject {
     Q_PROPERTY(QStringList problems READ problems NOTIFY problemsChanged)
     Q_PROPERTY(QStringList microphones READ microphones NOTIFY microphonesChanged)
     Q_PROPERTY(QString microphone READ microphone WRITE setMicrophone NOTIFY settingsChanged)
+    Q_PROPERTY(QString provider READ provider WRITE setProvider NOTIFY settingsChanged)
     Q_PROPERTY(QString language READ language WRITE setLanguage NOTIFY settingsChanged)
     Q_PROPERTY(QString insertMode READ insertMode WRITE setInsertMode NOTIFY settingsChanged)
     Q_PROPERTY(bool showHud READ showHud WRITE setShowHud NOTIFY settingsChanged)
@@ -82,6 +83,7 @@ public:
     QStringList problems() const;
     QStringList microphones() const;
     QString microphone() const { return m_config.microphone; }
+    QString provider() const { return m_config.provider; }
     QString language() const { return m_config.language; }
     QString insertMode() const { return m_config.insertMode; }
     bool showHud() const { return m_config.showHud; }
@@ -89,7 +91,7 @@ public:
     bool cleanupAvailable() const { return !Config::cleanupKey().isEmpty(); }
     QString vocabulary() const { return m_config.vocabulary.join(", "); }
     bool hasKey() const { return !m_config.effectiveKey().isEmpty(); }
-    bool keyFromEnvironment() const { return Config::keyFromEnvironment(); }
+    bool keyFromEnvironment() const { return m_config.keyFromEnvironment(); }
     QString version() const;
     bool microphoneFound() const;
     QStringList missingTools() const;
@@ -105,6 +107,7 @@ public:
     QString failureReason() const { return m_failure; }
 
     void setMicrophone(const QString &description);
+    void setProvider(const QString &provider);
     void setLanguage(const QString &code);
     void setInsertMode(const QString &mode);
     void setShowHud(bool show);

@@ -17,6 +17,10 @@
 .idea/
 .vscode/
 
+# Local workspace artifacts, never committed
+.optim-jev/
+plans/
+
 # Trail and agent caches
 graft/
 .ship-out/

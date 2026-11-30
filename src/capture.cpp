@@ -36,10 +36,11 @@ QString MicCapture::start(const QString &deviceDescription) {
         if (!frames.isEmpty())
             emit pcm(frames);
     });
-    connect(m_source.get(), &QAudioSource::stateChanged, this, [this](QAudio::State state) {
-        if (state == QAudio::StoppedState && m_source && m_source->error() != QAudio::NoError)
+    // Queued: the listener stops capture, which deletes the source, and that must not happen inside its own signal.
+    connect(m_source.get(), &QAudioSource::stateChanged, this, [this] {
+        if (m_source && m_source->state() == QAudio::StoppedState && m_source->error() != QAudio::NoError)
             emit failed(QCoreApplication::translate("MicCapture", "The microphone stopped working"));
-    });
+    }, Qt::QueuedConnection);
     return {};
 }
 

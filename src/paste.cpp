@@ -38,7 +38,7 @@ Run run(const QString &program, const QStringList &args, const QByteArray &input
     if (!process.waitForFinished(timeoutMs)) {
         process.kill();
         process.waitForFinished(500);
-        result.err = QStringLiteral("timeout");
+        result.err = Paste::tr("timeout");
         return result;
     }
     result.code = process.exitStatus() == QProcess::NormalExit ? process.exitCode() : -1;

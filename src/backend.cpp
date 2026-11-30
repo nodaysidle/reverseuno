@@ -75,7 +75,11 @@ Backend::~Backend() {
 
 QString Backend::version() const { return QStringLiteral(APP_VERSION); }
 
-QString Backend::keyProblem() const { return tr("No Deepgram API key: add one in settings (S) or set DEEPGRAM_API_KEY"); }
+QString Backend::keyProblem() const {
+    if (m_config.provider == "mistral")
+        return tr("No Mistral API key: add one in settings (S) or set MISTRAL_API_KEY");
+    return tr("No Deepgram API key: add one in settings (S) or set DEEPGRAM_API_KEY");
+}
 
 QStringList Backend::problems() const {
     QStringList list;
@@ -174,6 +178,16 @@ void Backend::setMicrophone(const QString &description) {
     emit settingsChanged();
 }
 
+void Backend::setProvider(const QString &provider) {
+    if ((provider != "deepgram" && provider != "mistral") || provider == m_config.provider)
+        return;
+    m_config.provider = provider;
+    saveConfig();
+    emit settingsChanged();
+    emit keyChanged();
+    refreshProblems();
+}
+
 void Backend::setLanguage(const QString &code) {
     if (code.isEmpty() || code == m_config.language)
         return;
@@ -219,7 +233,10 @@ void Backend::setVocabulary(const QString &words) {
 }
 
 void Backend::setApiKey(const QString &key) {
-    m_config.apiKey = key.trimmed();
+    if (m_config.provider == "mistral")
+        m_config.mistralApiKey = key.trimmed();
+    else
+        m_config.apiKey = key.trimmed();
     saveConfig();
     emit keyChanged();
     refreshProblems();
@@ -255,7 +272,7 @@ bool Backend::start() {
     }
 
     discardStream();
-    m_stream = new SttStream(m_options.sttWsUrl, this);
+    m_stream = new SttStream(m_options.sttWsUrl, SttConfig::providerFromString(m_config.provider), this);
     connect(m_stream, &SttStream::interim, this, [this](const QString &text) {
         m_interim = text;
         emit interimChanged();
@@ -342,7 +359,8 @@ bool Backend::stop() {
 void Backend::runBatch() {
     const QByteArray wav = SttConfig::wav(m_pcm);
     m_pcm.clear();
-    m_stt.transcribe(wav, m_config.effectiveKey(), m_config.language, m_config.vocabulary);
+    m_stt.transcribe(wav, m_config.effectiveKey(), m_config.language, m_config.vocabulary,
+                     SttConfig::providerFromString(m_config.provider));
 }
 
 void Backend::onSttResult(const SttResult &result) {
@@ -420,16 +438,24 @@ void Backend::dispatchInsert(quint64 gen, const QString &text, const QString &mo
 }
 
 void Backend::onInsertFinished(quint64 gen, const Paste::Result &result) {
-    if (gen != m_deliveryGen || m_state != "inserting")
+    // A paste cannot be stopped once it runs, so one that was cancelled meanwhile
+    // still replaced the clipboard: put the old one back in that case too.
+    if (result.ok && result.restoreDelayMs > 0) {
+        m_restore = result;
+        m_restoreTimer.start(result.restoreDelayMs);
+    }
+    if (gen != m_deliveryGen || m_state != "inserting") {
+        // Cancelled, but the text did land: it is not unsaved.
+        if (m_state != "inserting" && result.written == m_transcript && (result.ok || result.onClipboard)) {
+            m_delivered = true;
+            emit unsavedChanged();
+        }
         return;
+    }
     m_delivered = result.ok || result.onClipboard;
     if (result.ok) {
         setNotice(result.note);
         setState("done");
-        if (result.restoreDelayMs > 0) {
-            m_restore = result;
-            m_restoreTimer.start(result.restoreDelayMs);
-        }
     } else {
         fail(result.error);
     }

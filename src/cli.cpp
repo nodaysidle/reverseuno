@@ -100,7 +100,9 @@ int transcribe(const QStringList &args, const CliOptions &options) {
     const Config config = Config::load(configPath);
     const QString key = config.effectiveKey();
     if (key.isEmpty())
-        return fail(options, tr("No Deepgram API key: set DEEPGRAM_API_KEY or save one in the reverseuno window."));
+        return fail(options, config.provider == "mistral"
+                                 ? tr("No Mistral API key: set MISTRAL_API_KEY or save one in the reverseuno window.")
+                                 : tr("No Deepgram API key: set DEEPGRAM_API_KEY or save one in the reverseuno window."));
     const QString ffmpeg = QStandardPaths::findExecutable("ffmpeg");
     if (ffmpeg.isEmpty())
         return fail(options, tr("ffmpeg is not installed (package ffmpeg)"));
@@ -127,12 +129,12 @@ int transcribe(const QStringList &args, const CliOptions &options) {
         if (pcm.size() > kMaxPcmBytes) {
             convert.kill();
             convert.waitForFinished(500);
-            return fail(options, tr("ffmpeg could not read %1: %2").arg(file, QStringLiteral("audio exceeds size limit")));
+            return fail(options, tr("ffmpeg could not read %1: %2").arg(file, tr("audio exceeds size limit")));
         }
         if (elapsed.elapsed() > kFfmpegTimeoutMs) {
             convert.kill();
             convert.waitForFinished(500);
-            return fail(options, tr("ffmpeg could not read %1: %2").arg(file, QStringLiteral("timeout")));
+            return fail(options, tr("ffmpeg could not read %1: %2").arg(file, tr("timeout")));
         }
     }
     pcm += convert.readAllStandardOutput();
@@ -152,7 +154,8 @@ int transcribe(const QStringList &args, const CliOptions &options) {
         result = r;
         loop.quit();
     });
-    stt.transcribe(SttConfig::wav(pcm), key, config.language);
+    stt.transcribe(SttConfig::wav(pcm), key, config.language, config.vocabulary,
+                   SttConfig::providerFromString(config.provider));
     loop.exec();
     if (!result.ok)
         return fail(options, result.error);
@@ -194,12 +197,6 @@ int installSkill(const QStringList &args, const CliOptions &options) {
 }
 
 } // namespace
-
-bool isHeadlessCommand(const QString &command) {
-    static const QStringList commands{"start", "stop",   "toggle", "cancel", "quit",
-                                      "transcribe", "skill", "help", "--help", "-h", "--version"};
-    return commands.contains(command);
-}
 
 bool showRunningInstance(const QString &busName) {
     QString reply, problem;

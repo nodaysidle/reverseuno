@@ -5,9 +5,12 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QProcess>
+#include <QRegularExpression>
 #include <QSaveFile>
 #include <QSet>
 #include <QStandardPaths>
+
+#include <algorithm>
 
 namespace {
 
@@ -78,6 +81,21 @@ QString backupPath(const QString &path) {
     for (int n = 1; QFile::exists(candidate); ++n)
         candidate = base + "-" + QString::number(n);
     return candidate;
+}
+
+// Keeps the newest few backups of path; only names backupPath could have made are touched.
+void pruneBackups(const QString &path, int keep = 3) {
+    const QFileInfo info(path);
+    const QRegularExpression re('^' + QRegularExpression::escape(info.fileName()) + R"(\.bak\.(\d+)(?:-(\d+))?\z)");
+    QList<std::pair<std::pair<qint64, qint64>, QString>> found;
+    for (const QString &name : info.dir().entryList(QDir::Files | QDir::Hidden)) {
+        const auto m = re.match(name);
+        if (m.hasMatch())
+            found.append({{m.captured(1).toLongLong(), m.captured(2).toLongLong()}, name});
+    }
+    std::sort(found.begin(), found.end(), [](const auto &a, const auto &b) { return a.first > b.first; });
+    for (qsizetype i = keep; i < found.size(); ++i)
+        QFile::remove(info.dir().filePath(found[i].second));
 }
 
 } // namespace
@@ -202,6 +220,7 @@ Hypr::Result Hypr::install(File file, const QString &binary) {
     if (!hyprctl({"reload"}).ok) {
         // Not running (or not answering): keep the change, but say it was not checked.
         result.ok = true;
+        pruneBackups(path);
         result.message = tr("Written to %1. Hyprland did not answer, so it was not validated.").arg(path);
         return result;
     }
@@ -220,6 +239,7 @@ Hypr::Result Hypr::install(File file, const QString &binary) {
         return result;
     }
     result.ok = true;
+    pruneBackups(path);
     result.message = existed ? tr("Installed in %1 (backup: %2)").arg(path, backup) : tr("Installed in %1").arg(path);
     return result;
 }
